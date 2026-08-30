@@ -4,22 +4,28 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
+	"math"
 	"net"
 	"sync"
 	"time"
 )
 
+const DefaultMaxMessageSize uint64 = 16 * 1024 * 1024
+
 type Config struct {
 	BackendAddress string
 	DialTimeout    time.Duration
+	MaxMessageSize uint64
+	ProtocolDebug  bool
 }
 
 type Server struct {
 	backendAddress string
 	dialer         net.Dialer
 	logger         *slog.Logger
+	maxMessageSize uint32
+	protocolDebug  bool
 }
 
 func NewServer(config Config, logger *slog.Logger) (*Server, error) {
@@ -32,13 +38,21 @@ func NewServer(config Config, logger *slog.Logger) (*Server, error) {
 	if logger == nil {
 		return nil, errors.New("logger is required")
 	}
+	if config.MaxMessageSize == 0 {
+		config.MaxMessageSize = DefaultMaxMessageSize
+	}
+	if config.MaxMessageSize < 8 || config.MaxMessageSize > math.MaxInt32 {
+		return nil, fmt.Errorf("maximum message size must be between 8 and %d bytes", uint64(math.MaxInt32))
+	}
 
 	return &Server{
 		backendAddress: config.BackendAddress,
 		dialer: net.Dialer{
 			Timeout: config.DialTimeout,
 		},
-		logger: logger,
+		logger:         logger,
+		maxMessageSize: uint32(config.MaxMessageSize),
+		protocolDebug:  config.ProtocolDebug,
 	}, nil
 }
 
@@ -97,46 +111,4 @@ func (s *Server) handleConnection(ctx context.Context, client net.Conn) {
 	defer backend.Close()
 
 	s.relay(ctx, client, backend)
-}
-
-func (s *Server) relay(ctx context.Context, client, backend net.Conn) {
-	// TCP is full duplex, so each direction must be copied independently.
-	copyResults := make(chan error, 2)
-	go copyConnection(backend, client, copyResults)
-	go copyConnection(client, backend, copyResults)
-
-	ctxDone := ctx.Done()
-	for completed := 0; completed < 2; {
-		select {
-		case err := <-copyResults:
-			completed++
-			if err != nil {
-				_ = client.Close()
-				_ = backend.Close()
-				if ctx.Err() == nil {
-					s.logger.Debug("connection copy stopped", "error", err)
-				}
-			}
-		case <-ctxDone:
-			_ = client.Close()
-			_ = backend.Close()
-			// A nil channel disables this case while both copy goroutines exit.
-			ctxDone = nil
-		}
-	}
-}
-
-func copyConnection(destination, source net.Conn, result chan<- error) {
-	_, err := io.Copy(destination, source)
-
-	// Propagate EOF in this direction without interrupting bytes still flowing
-	// in the opposite direction.
-	if tcpDestination, ok := destination.(*net.TCPConn); ok {
-		_ = tcpDestination.CloseWrite()
-	}
-	if tcpSource, ok := source.(*net.TCPConn); ok {
-		_ = tcpSource.CloseRead()
-	}
-
-	result <- err
 }

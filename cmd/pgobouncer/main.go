@@ -17,12 +17,20 @@ func main() {
 	listenAddress := flag.String("listen", "127.0.0.1:6432", "address on which to accept PostgreSQL clients")
 	backendAddress := flag.String("backend", "127.0.0.1:5432", "PostgreSQL server address")
 	dialTimeout := flag.Duration("dial-timeout", 5*time.Second, "timeout for connecting to PostgreSQL")
+	maxMessageSize := flag.Uint64("max-message-size", proxy.DefaultMaxMessageSize, "maximum PostgreSQL message size in bytes")
+	protocolDebug := flag.Bool("protocol-debug", false, "log PostgreSQL message types and sizes")
 	flag.Parse()
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	logLevel := new(slog.LevelVar)
+	if *protocolDebug {
+		logLevel.Set(slog.LevelDebug)
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 	server, err := proxy.NewServer(proxy.Config{
 		BackendAddress: *backendAddress,
 		DialTimeout:    *dialTimeout,
+		MaxMessageSize: *maxMessageSize,
+		ProtocolDebug:  *protocolDebug,
 	}, logger)
 	if err != nil {
 		logger.Error("invalid configuration", "error", err)

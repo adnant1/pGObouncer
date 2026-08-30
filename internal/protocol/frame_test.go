@@ -1,0 +1,236 @@
+package protocol
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"testing"
+)
+
+const testMaxMessageSize = 1024
+
+func TestReadStartupPacketFromFragmentedReads(t *testing.T) {
+	wirePacket := startupPacket(196608, []byte("user\x00alice\x00database\x00app\x00\x00"))
+
+	packet, err := ReadStartupPacket(&chunkReader{data: wirePacket, chunkSize: 2}, testMaxMessageSize)
+	if err != nil {
+		t.Fatalf("read startup packet: %v", err)
+	}
+	if packet.Kind() != StartupMessage {
+		t.Fatalf("kind = %q, want %q", packet.Kind(), StartupMessage)
+	}
+	if packet.Code() != 196608 {
+		t.Fatalf("code = %d, want 196608", packet.Code())
+	}
+	if packet.Size() != len(wirePacket) {
+		t.Fatalf("size = %d, want %d", packet.Size(), len(wirePacket))
+	}
+
+	var forwarded bytes.Buffer
+	written, err := packet.WriteTo(&forwarded)
+	if err != nil {
+		t.Fatalf("write startup packet: %v", err)
+	}
+	if written != int64(len(wirePacket)) {
+		t.Fatalf("written = %d, want %d", written, len(wirePacket))
+	}
+	if !bytes.Equal(forwarded.Bytes(), wirePacket) {
+		t.Fatalf("forwarded packet = %v, want %v", forwarded.Bytes(), wirePacket)
+	}
+}
+
+func TestReadStartupPacketKinds(t *testing.T) {
+	tests := []struct {
+		name string
+		code uint32
+		kind StartupKind
+	}{
+		{name: "SSL", code: sslRequestCode, kind: SSLRequest},
+		{name: "cancel", code: cancelRequestCode, kind: CancelRequest},
+		{name: "GSS encryption", code: gssENCRequestCode, kind: GSSENCRequest},
+		{name: "protocol version", code: 196608, kind: StartupMessage},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			packet, err := ReadStartupPacket(bytes.NewReader(startupPacket(test.code, nil)), testMaxMessageSize)
+			if err != nil {
+				t.Fatalf("read startup packet: %v", err)
+			}
+			if packet.Kind() != test.kind {
+				t.Fatalf("kind = %q, want %q", packet.Kind(), test.kind)
+			}
+		})
+	}
+}
+
+func TestReadMultipleMessagesFromOneRead(t *testing.T) {
+	firstWireMessage := typedMessage('Q', []byte("select 1\x00"))
+	secondWireMessage := typedMessage('X', nil)
+	reader := bytes.NewReader(append(firstWireMessage, secondWireMessage...))
+
+	first, err := ReadMessage(reader, testMaxMessageSize)
+	if err != nil {
+		t.Fatalf("read first message: %v", err)
+	}
+	second, err := ReadMessage(reader, testMaxMessageSize)
+	if err != nil {
+		t.Fatalf("read second message: %v", err)
+	}
+
+	if first.Type() != 'Q' {
+		t.Fatalf("first type = %q, want Q", first.Type())
+	}
+	if second.Type() != 'X' {
+		t.Fatalf("second type = %q, want X", second.Type())
+	}
+	if reader.Len() != 0 {
+		t.Fatalf("reader has %d bytes remaining", reader.Len())
+	}
+}
+
+func TestReadMessageFromFragmentedReads(t *testing.T) {
+	wireMessage := typedMessage('D', []byte("row data"))
+
+	message, err := ReadMessage(&chunkReader{data: wireMessage, chunkSize: 1}, testMaxMessageSize)
+	if err != nil {
+		t.Fatalf("read message: %v", err)
+	}
+	if message.Type() != 'D' {
+		t.Fatalf("type = %q, want D", message.Type())
+	}
+	if message.Size() != len(wireMessage) {
+		t.Fatalf("size = %d, want %d", message.Size(), len(wireMessage))
+	}
+
+	var forwarded bytes.Buffer
+	written, err := message.WriteTo(&forwarded)
+	if err != nil {
+		t.Fatalf("write message: %v", err)
+	}
+	if written != int64(len(wireMessage)) {
+		t.Fatalf("written = %d, want %d", written, len(wireMessage))
+	}
+	if !bytes.Equal(forwarded.Bytes(), wireMessage) {
+		t.Fatalf("forwarded message = %v, want %v", forwarded.Bytes(), wireMessage)
+	}
+}
+
+func TestReadRejectsInvalidLengths(t *testing.T) {
+	tests := []struct {
+		name string
+		read func([]byte) error
+		data []byte
+	}{
+		{
+			name: "startup packet shorter than header",
+			data: uint32Bytes(7),
+			read: func(data []byte) error {
+				_, err := ReadStartupPacket(bytes.NewReader(data), testMaxMessageSize)
+				return err
+			},
+		},
+		{
+			name: "typed message shorter than length field",
+			data: append([]byte{'Q'}, uint32Bytes(3)...),
+			read: func(data []byte) error {
+				_, err := ReadMessage(bytes.NewReader(data), testMaxMessageSize)
+				return err
+			},
+		},
+		{
+			name: "length with signed bit set",
+			data: append([]byte{'Q'}, uint32Bytes(1<<31)...),
+			read: func(data []byte) error {
+				_, err := ReadMessage(bytes.NewReader(data), ^uint32(0))
+				return err
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := test.read(test.data); !errors.Is(err, ErrInvalidLength) {
+				t.Fatalf("error = %v, want ErrInvalidLength", err)
+			}
+		})
+	}
+}
+
+func TestReadRejectsOversizedMessagesBeforeReadingBodies(t *testing.T) {
+	tests := []struct {
+		name string
+		read func([]byte) error
+		data []byte
+	}{
+		{
+			name: "startup packet",
+			data: uint32Bytes(testMaxMessageSize + 1),
+			read: func(data []byte) error {
+				_, err := ReadStartupPacket(bytes.NewReader(data), testMaxMessageSize)
+				return err
+			},
+		},
+		{
+			name: "typed message",
+			data: append([]byte{'Q'}, uint32Bytes(testMaxMessageSize+1)...),
+			read: func(data []byte) error {
+				_, err := ReadMessage(bytes.NewReader(data), testMaxMessageSize)
+				return err
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := test.read(test.data); !errors.Is(err, ErrMessageTooLarge) {
+				t.Fatalf("error = %v, want ErrMessageTooLarge", err)
+			}
+		})
+	}
+}
+
+func TestReadReportsTruncatedBodies(t *testing.T) {
+	_, err := ReadMessage(bytes.NewReader(typedMessage('Q', []byte("query"))[:7]), testMaxMessageSize)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("error = %v, want io.ErrUnexpectedEOF", err)
+	}
+}
+
+type chunkReader struct {
+	data      []byte
+	chunkSize int
+}
+
+func (r *chunkReader) Read(destination []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	readSize := min(len(destination), r.chunkSize, len(r.data))
+	copy(destination, r.data[:readSize])
+	r.data = r.data[readSize:]
+	return readSize, nil
+}
+
+func startupPacket(code uint32, payload []byte) []byte {
+	packet := make([]byte, lengthFieldSize+startupCodeSize+len(payload))
+	binary.BigEndian.PutUint32(packet, uint32(len(packet)))
+	binary.BigEndian.PutUint32(packet[lengthFieldSize:], code)
+	copy(packet[lengthFieldSize+startupCodeSize:], payload)
+	return packet
+}
+
+func typedMessage(messageType byte, payload []byte) []byte {
+	message := make([]byte, messageTypeSize+lengthFieldSize+len(payload))
+	message[0] = messageType
+	binary.BigEndian.PutUint32(message[messageTypeSize:], uint32(lengthFieldSize+len(payload)))
+	copy(message[messageTypeSize+lengthFieldSize:], payload)
+	return message
+}
+
+func uint32Bytes(value uint32) []byte {
+	data := make([]byte, 4)
+	binary.BigEndian.PutUint32(data, value)
+	return data
+}

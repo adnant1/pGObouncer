@@ -83,13 +83,23 @@ func TestPostgreSQLThroughProxy(t *testing.T) {
 			}
 			defer connection.Close(ctx)
 
-			var answer int
-			if err := connection.QueryRow(ctx, "select 42").Scan(&answer); err != nil {
-				t.Errorf("client %d: query through proxy: %v", clientNumber, err)
+			var simpleAnswer int
+			if err := connection.QueryRow(ctx, "select 21 * 2", pgx.QueryExecModeSimpleProtocol).Scan(&simpleAnswer); err != nil {
+				t.Errorf("client %d: simple query through proxy: %v", clientNumber, err)
 				return
 			}
-			if answer != 42 {
-				t.Errorf("client %d: received %d, want 42", clientNumber, answer)
+			if simpleAnswer != 42 {
+				t.Errorf("client %d: simple query returned %d, want 42", clientNumber, simpleAnswer)
+				return
+			}
+
+			var extendedAnswer int
+			if err := connection.QueryRow(ctx, "select $1::int", 42).Scan(&extendedAnswer); err != nil {
+				t.Errorf("client %d: extended query through proxy: %v", clientNumber, err)
+				return
+			}
+			if extendedAnswer != 42 {
+				t.Errorf("client %d: extended query returned %d, want 42", clientNumber, extendedAnswer)
 			}
 		}()
 	}
