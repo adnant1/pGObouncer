@@ -200,6 +200,15 @@ func TestReadyForQueryStatus(t *testing.T) {
 	if !ok || status != 'I' {
 		t.Fatalf("ReadyForQueryStatus() = %q, %t, want I, true", status, ok)
 	}
+	if body := message.Body(); !bytes.Equal(body, []byte{'I'}) {
+		t.Fatalf("Body() = %v, want [I]", body)
+	}
+	body := message.Body()
+	body[0] = 'E'
+	status, ok = message.ReadyForQueryStatus()
+	if !ok || status != 'I' {
+		t.Fatalf("mutating Body result changed frame status to %q, %t", status, ok)
+	}
 
 	notReady, err := ReadMessage(bytes.NewReader(typedMessage('Q', []byte{'I'})), testMaxMessageSize)
 	if err != nil {

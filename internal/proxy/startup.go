@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	protocolViolationCode = "08P01"
-	invalidCatalogCode    = "3D000"
-	connectionFailureCode = "08006"
+	protocolViolationCode   = "08P01"
+	invalidCatalogCode      = "3D000"
+	connectionFailureCode   = "08006"
+	featureNotSupportedCode = "0A000"
 )
 
 type establishedBackend struct {
@@ -47,7 +48,7 @@ func (s *Server) serveClient(ctx context.Context, client net.Conn) error {
 
 	packet, startup, cancellation, err := s.receiveClientStartup(client)
 	if err != nil {
-		s.sendStartupError(client, protocolViolationCode, "invalid PostgreSQL startup message")
+		s.sendClientFatalError(client, protocolViolationCode, "invalid PostgreSQL startup message")
 		return err
 	}
 	if cancellation {
@@ -55,7 +56,7 @@ func (s *Server) serveClient(ctx context.Context, client net.Conn) error {
 	}
 	if startup.Database != s.backendDatabase {
 		message := fmt.Sprintf("database %q is not configured", startup.Database)
-		s.sendStartupError(client, invalidCatalogCode, message)
+		s.sendClientFatalError(client, invalidCatalogCode, message)
 		return errors.New(message)
 	}
 
@@ -63,26 +64,19 @@ func (s *Server) serveClient(ctx context.Context, client net.Conn) error {
 	if err != nil {
 		s.logger.Error("establish PostgreSQL backend connection", "backend", s.backendAddress, "error", err)
 		code, message := clientBackendError(err)
-		s.sendStartupError(client, code, message)
+		s.sendClientFatalError(client, code, message)
 		return err
 	}
-	returnBackend := false
-	defer func() {
-		if returnBackend {
-			s.backendPool.release(backend)
-		} else {
-			s.backendPool.discard(backend)
-		}
-	}()
 
 	if err := s.completeClientStartup(client, backend); err != nil {
+		s.backendPool.release(backend)
 		return err
 	}
+	s.backendPool.release(backend)
 
 	close(startupDone)
 	startupWatcherActive = false
-	returnBackend = s.relay(ctx, client, backend)
-	return nil
+	return s.relayTransactions(ctx, client)
 }
 
 func (s *Server) receiveClientStartup(client net.Conn) (protocol.StartupPacket, protocol.Startup, bool, error) {
@@ -188,7 +182,7 @@ func (s *Server) forwardCancellation(ctx context.Context, packet protocol.Startu
 	return nil
 }
 
-func (s *Server) sendStartupError(client net.Conn, code, message string) {
+func (s *Server) sendClientFatalError(client net.Conn, code, message string) {
 	errorResponse := &pgproto3.ErrorResponse{
 		Severity:            "FATAL",
 		SeverityUnlocalized: "FATAL",
@@ -196,7 +190,7 @@ func (s *Server) sendStartupError(client net.Conn, code, message string) {
 		Message:             message,
 	}
 	if err := writeBackendMessages(client, errorResponse); err != nil {
-		s.logger.Debug("send client startup error", "error", err)
+		s.logger.Debug("send client error", "error", err)
 	}
 }
 

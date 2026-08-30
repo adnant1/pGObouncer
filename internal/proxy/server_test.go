@@ -449,6 +449,16 @@ func startProtocolBackend(t *testing.T) (string, func()) {
 						}
 						return
 					}
+					if message.Type() == 'Q' && string(message.Body()) == "DISCARD ALL\x00" {
+						if err := writeBackendMessages(
+							connection,
+							&pgproto3.CommandComplete{CommandTag: []byte("DISCARD ALL")},
+							&pgproto3.ReadyForQuery{TxStatus: 'I'},
+						); err != nil && ctx.Err() == nil {
+							t.Errorf("backend: write validation response: %v", err)
+						}
+						continue
+					}
 					if _, err := message.WriteTo(connection); err != nil {
 						if ctx.Err() == nil {
 							t.Errorf("backend: write message: %v", err)

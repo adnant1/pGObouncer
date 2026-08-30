@@ -165,6 +165,13 @@ func (m Message) Size() int {
 	return len(m.data)
 }
 
+// Body returns a copy of the message bytes after its type and length fields.
+func (m Message) Body() []byte {
+	body := make([]byte, len(m.data)-messageTypeSize-lengthFieldSize)
+	copy(body, m.data[messageTypeSize+lengthFieldSize:])
+	return body
+}
+
 // ReadyForQueryStatus returns the transaction status only when the message is
 // a complete ReadyForQuery frame.
 func (m Message) ReadyForQueryStatus() (byte, bool) {

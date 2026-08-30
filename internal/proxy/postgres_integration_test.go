@@ -121,6 +121,156 @@ func TestSequentialClientsReuseResetBackend(t *testing.T) {
 	}
 }
 
+func TestIdleClientsShareSingleBackend(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.MaxBackends = 1
+	proxyAddress := startIntegrationProxy(t, proxyConfig)
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	first, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect first client: %v", err)
+	}
+	defer first.Close(ctx)
+	second, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect second client: %v", err)
+	}
+	defer second.Close(ctx)
+
+	var firstProcessID, secondProcessID uint32
+	if err := first.QueryRow(ctx, "select pg_backend_pid()").Scan(&firstProcessID); err != nil {
+		t.Fatalf("query through first client: %v", err)
+	}
+	if err := second.QueryRow(ctx, "select pg_backend_pid()").Scan(&secondProcessID); err != nil {
+		t.Fatalf("query through second client: %v", err)
+	}
+	if secondProcessID != firstProcessID {
+		t.Fatalf("second client backend process ID = %d, want shared process %d", secondProcessID, firstProcessID)
+	}
+}
+
+func TestExplicitTransactionRetainsBackend(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.MaxBackends = 2
+	proxyAddress := startIntegrationProxy(t, proxyConfig)
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	first, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect first client: %v", err)
+	}
+	defer first.Close(ctx)
+	second, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect second client: %v", err)
+	}
+	defer second.Close(ctx)
+
+	transaction, err := first.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin transaction: %v", err)
+	}
+	defer transaction.Rollback(ctx)
+	var beforeProcessID, duringProcessID, otherProcessID uint32
+	if err := transaction.QueryRow(ctx, "select pg_backend_pid()").Scan(&beforeProcessID); err != nil {
+		t.Fatalf("query transaction backend: %v", err)
+	}
+	if err := second.QueryRow(ctx, "select pg_backend_pid()").Scan(&otherProcessID); err != nil {
+		t.Fatalf("query concurrent backend: %v", err)
+	}
+	if err := transaction.QueryRow(ctx, "select pg_backend_pid()").Scan(&duringProcessID); err != nil {
+		t.Fatalf("query transaction backend again: %v", err)
+	}
+	if duringProcessID != beforeProcessID {
+		t.Fatalf("transaction moved from backend %d to %d", beforeProcessID, duringProcessID)
+	}
+	if otherProcessID == beforeProcessID {
+		t.Fatalf("concurrent client shared active transaction backend %d", beforeProcessID)
+	}
+	if err := transaction.Commit(ctx); err != nil {
+		t.Fatalf("commit transaction: %v", err)
+	}
+}
+
+func TestFailedTransactionRetainsBackendUntilRollback(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.MaxBackends = 1
+	proxyAddress := startIntegrationProxy(t, proxyConfig)
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	first, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect first client: %v", err)
+	}
+	defer first.Close(ctx)
+	second, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect second client: %v", err)
+	}
+	defer second.Close(ctx)
+
+	transaction, err := first.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin transaction: %v", err)
+	}
+	if _, err := transaction.Exec(ctx, "select missing_column"); err == nil {
+		t.Fatal("invalid query succeeded")
+	}
+
+	secondResult := make(chan error, 1)
+	go func() {
+		var answer int
+		secondResult <- second.QueryRow(ctx, "select 42").Scan(&answer)
+	}()
+	select {
+	case err := <-secondResult:
+		t.Fatalf("second client completed while failed transaction owned backend: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	if err := transaction.Rollback(ctx); err != nil {
+		t.Fatalf("rollback failed transaction: %v", err)
+	}
+	select {
+	case err := <-secondResult:
+		if err != nil {
+			t.Fatalf("second client query after rollback: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second client did not acquire backend after rollback")
+	}
+}
+
+func TestNamedPreparedStatementIsRejected(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyAddress := startIntegrationProxy(t, integrationProxyConfig(backendConfig))
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	connection, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect client: %v", err)
+	}
+	defer connection.Close(ctx)
+	_, err = connection.Prepare(ctx, "session_statement", "select 1")
+	assertPostgreSQLErrorCode(t, err, featureNotSupportedCode)
+}
+
 func TestProxyRejectsUnconfiguredClientDatabase(t *testing.T) {
 	backendConfig := integrationBackendConfig(t)
 	requireIntegrationBackend(t, backendConfig)
@@ -232,6 +382,9 @@ func integrationClientConfig(t *testing.T, backendConfig *pgx.ConnConfig, proxyA
 	}
 	clientConfig.Host = host
 	clientConfig.Port = uint16(port)
+	// Transaction pooling supports the unnamed extended-query protocol but not
+	// prepared statements that must remain on one backend across transactions.
+	clientConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
 	return clientConfig
 }
 
