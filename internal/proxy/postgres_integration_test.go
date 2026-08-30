@@ -74,6 +74,53 @@ func TestPostgreSQLThroughProxy(t *testing.T) {
 	clients.Wait()
 }
 
+func TestSequentialClientsReuseResetBackend(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.MaxBackends = 1
+	proxyAddress := startIntegrationProxy(t, proxyConfig)
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	first, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect first client: %v", err)
+	}
+	var firstProcessID uint32
+	if err := first.QueryRow(ctx, "select pg_backend_pid()").Scan(&firstProcessID); err != nil {
+		t.Fatalf("query first backend process ID: %v", err)
+	}
+	if _, err := first.Exec(ctx, "set application_name = 'first-client'"); err != nil {
+		t.Fatalf("set first client session state: %v", err)
+	}
+	if err := first.Close(ctx); err != nil {
+		t.Fatalf("close first client: %v", err)
+	}
+
+	second, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect second client: %v", err)
+	}
+	defer second.Close(ctx)
+	var secondProcessID uint32
+	var applicationName string
+	if err := second.QueryRow(ctx, "select pg_backend_pid(), current_setting('application_name')").Scan(
+		&secondProcessID,
+		&applicationName,
+	); err != nil {
+		t.Fatalf("query reused backend: %v", err)
+	}
+	if secondProcessID != firstProcessID {
+		t.Fatalf("second backend process ID = %d, want reused process %d", secondProcessID, firstProcessID)
+	}
+	if applicationName != "" {
+		t.Fatalf("reused backend application_name = %q, want reset value", applicationName)
+	}
+}
+
 func TestProxyRejectsUnconfiguredClientDatabase(t *testing.T) {
 	backendConfig := integrationBackendConfig(t)
 	requireIntegrationBackend(t, backendConfig)
@@ -136,6 +183,7 @@ func integrationProxyConfig(backendConfig *pgx.ConnConfig) Config {
 		BackendPassword: backendConfig.Password,
 		ClientAuthMode:  ClientAuthTrust,
 		DialTimeout:     time.Second,
+		MaxBackends:     2,
 	}
 }
 

@@ -22,6 +22,7 @@ func main() {
 	dialTimeout := flag.Duration("dial-timeout", 5*time.Second, "timeout for connecting to PostgreSQL")
 	maxMessageSize := flag.Uint64("max-message-size", proxy.DefaultMaxMessageSize, "maximum PostgreSQL message size in bytes")
 	protocolDebug := flag.Bool("protocol-debug", false, "log PostgreSQL message types and sizes")
+	maxBackends := flag.Int("max-backends", 10, "maximum number of PostgreSQL backend connections")
 	flag.Parse()
 
 	logLevel := new(slog.LevelVar)
@@ -38,6 +39,7 @@ func main() {
 		DialTimeout:     *dialTimeout,
 		MaxMessageSize:  *maxMessageSize,
 		ProtocolDebug:   *protocolDebug,
+		MaxBackends:     *maxBackends,
 	}, logger)
 	if err != nil {
 		logger.Error("invalid configuration", "error", err)

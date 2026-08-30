@@ -207,7 +207,7 @@ func TestClientStartupUsesAuthenticatedBackendMetadata(t *testing.T) {
 				receivedParameter = true
 			}
 		case *pgproto3.BackendKeyData:
-			receivedKey = message.ProcessID == 1234 && bytes.Equal(message.SecretKey, []byte{0, 0, 0, 1})
+			receivedKey = message.ProcessID == 0 && bytes.Equal(message.SecretKey, []byte{0, 0, 0, 0})
 		case *pgproto3.ReadyForQuery:
 			if message.TxStatus != 'I' {
 				t.Fatalf("transaction status = %q, want I", message.TxStatus)
@@ -330,6 +330,7 @@ func TestNewServerValidatesConfiguration(t *testing.T) {
 		{name: "missing user", config: configWith(validConfig, func(config *Config) { config.BackendUser = "" }), logger: logger},
 		{name: "invalid client auth", config: configWith(validConfig, func(config *Config) { config.ClientAuthMode = "invalid" }), logger: logger},
 		{name: "invalid timeout", config: configWith(validConfig, func(config *Config) { config.DialTimeout = 0 }), logger: logger},
+		{name: "invalid maximum backends", config: configWith(validConfig, func(config *Config) { config.MaxBackends = 0 }), logger: logger},
 		{name: "missing logger", config: validConfig},
 		{name: "message size too small", config: configWith(validConfig, func(config *Config) { config.MaxMessageSize = 7 }), logger: logger},
 	}
@@ -552,6 +553,7 @@ func testServerConfig(backendAddress string) Config {
 		BackendUser:     "backend-user",
 		ClientAuthMode:  ClientAuthTrust,
 		DialTimeout:     time.Second,
+		MaxBackends:     10,
 	}
 }
 

@@ -191,6 +191,25 @@ func TestReadMessageFromFragmentedReads(t *testing.T) {
 	}
 }
 
+func TestReadyForQueryStatus(t *testing.T) {
+	message, err := ReadMessage(bytes.NewReader(typedMessage('Z', []byte{'I'})), testMaxMessageSize)
+	if err != nil {
+		t.Fatalf("read ReadyForQuery: %v", err)
+	}
+	status, ok := message.ReadyForQueryStatus()
+	if !ok || status != 'I' {
+		t.Fatalf("ReadyForQueryStatus() = %q, %t, want I, true", status, ok)
+	}
+
+	notReady, err := ReadMessage(bytes.NewReader(typedMessage('Q', []byte{'I'})), testMaxMessageSize)
+	if err != nil {
+		t.Fatalf("read query: %v", err)
+	}
+	if _, ok := notReady.ReadyForQueryStatus(); ok {
+		t.Fatal("query message reported a ReadyForQuery status")
+	}
+}
+
 func TestReadRejectsInvalidLengths(t *testing.T) {
 	tests := []struct {
 		name string

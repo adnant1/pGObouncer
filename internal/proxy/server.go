@@ -29,6 +29,7 @@ type Config struct {
 	DialTimeout     time.Duration
 	MaxMessageSize  uint64
 	ProtocolDebug   bool
+	MaxBackends     int
 }
 
 type Server struct {
@@ -40,6 +41,7 @@ type Server struct {
 	logger          *slog.Logger
 	maxMessageSize  uint32
 	protocolDebug   bool
+	backendPool     *backendPool
 }
 
 func NewServer(config Config, logger *slog.Logger) (*Server, error) {
@@ -61,6 +63,9 @@ func NewServer(config Config, logger *slog.Logger) (*Server, error) {
 	if config.DialTimeout <= 0 {
 		return nil, errors.New("dial timeout must be greater than zero")
 	}
+	if config.MaxBackends <= 0 {
+		return nil, errors.New("maximum backend connections must be greater than zero")
+	}
 	if logger == nil {
 		return nil, errors.New("logger is required")
 	}
@@ -77,7 +82,7 @@ func NewServer(config Config, logger *slog.Logger) (*Server, error) {
 		return nil, err
 	}
 
-	return &Server{
+	server := &Server{
 		backendAddress:  config.BackendAddress,
 		backendConfig:   backendConfig,
 		backendDatabase: config.BackendDatabase,
@@ -86,7 +91,9 @@ func NewServer(config Config, logger *slog.Logger) (*Server, error) {
 		logger:          logger,
 		maxMessageSize:  uint32(config.MaxMessageSize),
 		protocolDebug:   config.ProtocolDebug,
-	}, nil
+	}
+	server.backendPool = newBackendPool(config.MaxBackends, config.DialTimeout, server.connectBackend)
+	return server, nil
 }
 
 func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
@@ -117,6 +124,7 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 		client, err := listener.Accept()
 		if err != nil {
 			cancel()
+			s.backendPool.close()
 			connections.Wait()
 			if ctx.Err() != nil {
 				return nil

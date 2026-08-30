@@ -59,14 +59,21 @@ func (s *Server) serveClient(ctx context.Context, client net.Conn) error {
 		return errors.New(message)
 	}
 
-	backend, err := s.connectBackend(ctx)
+	backend, err := s.backendPool.acquire(ctx, s.maxMessageSize)
 	if err != nil {
 		s.logger.Error("establish PostgreSQL backend connection", "backend", s.backendAddress, "error", err)
 		code, message := clientBackendError(err)
 		s.sendStartupError(client, code, message)
 		return err
 	}
-	defer backend.connection.Close()
+	returnBackend := false
+	defer func() {
+		if returnBackend {
+			s.backendPool.release(backend)
+		} else {
+			s.backendPool.discard(backend)
+		}
+	}()
 
 	if err := s.completeClientStartup(client, backend); err != nil {
 		return err
@@ -74,7 +81,7 @@ func (s *Server) serveClient(ctx context.Context, client net.Conn) error {
 
 	close(startupDone)
 	startupWatcherActive = false
-	s.relay(ctx, client, backend.connection)
+	returnBackend = s.relay(ctx, client, backend)
 	return nil
 }
 
@@ -105,10 +112,10 @@ func (s *Server) receiveClientStartup(client net.Conn) (protocol.StartupPacket, 
 	}
 }
 
-func (s *Server) connectBackend(ctx context.Context) (establishedBackend, error) {
+func (s *Server) connectBackend(ctx context.Context) (*establishedBackend, error) {
 	connection, err := pgconn.ConnectConfig(ctx, s.backendConfig.Copy())
 	if err != nil {
-		return establishedBackend{}, err
+		return nil, err
 	}
 	closeConnection := true
 	defer func() {
@@ -118,20 +125,20 @@ func (s *Server) connectBackend(ctx context.Context) (establishedBackend, error)
 	}()
 
 	if err := connection.SyncConn(ctx); err != nil {
-		return establishedBackend{}, fmt.Errorf("synchronize authenticated backend connection: %w", err)
+		return nil, fmt.Errorf("synchronize authenticated backend connection: %w", err)
 	}
 	hijacked, err := connection.Hijack()
 	if err != nil {
-		return establishedBackend{}, fmt.Errorf("take ownership of authenticated backend connection: %w", err)
+		return nil, fmt.Errorf("take ownership of authenticated backend connection: %w", err)
 	}
 	closeConnection = false
 
 	if hijacked.TxStatus != 'I' {
 		_ = hijacked.Conn.Close()
-		return establishedBackend{}, fmt.Errorf("authenticated backend is not idle: transaction status %q", hijacked.TxStatus)
+		return nil, fmt.Errorf("authenticated backend is not idle: transaction status %q", hijacked.TxStatus)
 	}
 
-	return establishedBackend{
+	return &establishedBackend{
 		connection:        hijacked.Conn,
 		parameterStatuses: hijacked.ParameterStatuses,
 		processID:         hijacked.PID,
@@ -140,7 +147,7 @@ func (s *Server) connectBackend(ctx context.Context) (establishedBackend, error)
 	}, nil
 }
 
-func (s *Server) completeClientStartup(client net.Conn, backend establishedBackend) error {
+func (s *Server) completeClientStartup(client net.Conn, backend *establishedBackend) error {
 	messages := []pgproto3.BackendMessage{&pgproto3.AuthenticationOk{}}
 
 	parameterNames := make([]string, 0, len(backend.parameterStatuses))
@@ -157,7 +164,9 @@ func (s *Server) completeClientStartup(client net.Conn, backend establishedBacke
 
 	messages = append(
 		messages,
-		&pgproto3.BackendKeyData{ProcessID: backend.processID, SecretKey: backend.secretKey},
+		// Backend cancellation credentials cannot safely outlive a pooled client
+		// session. Milestone 7 will replace these placeholders with proxy keys.
+		&pgproto3.BackendKeyData{SecretKey: make([]byte, 4)},
 		&pgproto3.ReadyForQuery{TxStatus: backend.transactionStatus},
 	)
 	if err := writeBackendMessages(client, messages...); err != nil {

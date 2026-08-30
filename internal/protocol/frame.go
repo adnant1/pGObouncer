@@ -165,6 +165,15 @@ func (m Message) Size() int {
 	return len(m.data)
 }
 
+// ReadyForQueryStatus returns the transaction status only when the message is
+// a complete ReadyForQuery frame.
+func (m Message) ReadyForQueryStatus() (byte, bool) {
+	if m.messageType != 'Z' || len(m.data) != messageTypeSize+lengthFieldSize+1 {
+		return 0, false
+	}
+	return m.data[len(m.data)-1], true
+}
+
 func (m Message) WriteTo(writer io.Writer) (int64, error) {
 	written, err := writeFull(writer, m.data)
 	if err != nil {
