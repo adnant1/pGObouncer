@@ -7,30 +7,56 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"net/url"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const DefaultMaxMessageSize uint64 = 16 * 1024 * 1024
 
+type ClientAuthMode string
+
+const ClientAuthTrust ClientAuthMode = "trust"
+
 type Config struct {
-	BackendAddress string
-	DialTimeout    time.Duration
-	MaxMessageSize uint64
-	ProtocolDebug  bool
+	BackendAddress  string
+	BackendDatabase string
+	BackendUser     string
+	BackendPassword string
+	ClientAuthMode  ClientAuthMode
+	DialTimeout     time.Duration
+	MaxMessageSize  uint64
+	ProtocolDebug   bool
 }
 
 type Server struct {
-	backendAddress string
-	dialer         net.Dialer
-	logger         *slog.Logger
-	maxMessageSize uint32
-	protocolDebug  bool
+	backendAddress  string
+	backendConfig   *pgconn.Config
+	backendDatabase string
+	clientAuthMode  ClientAuthMode
+	dialer          net.Dialer
+	logger          *slog.Logger
+	maxMessageSize  uint32
+	protocolDebug   bool
 }
 
 func NewServer(config Config, logger *slog.Logger) (*Server, error) {
 	if config.BackendAddress == "" {
 		return nil, errors.New("backend address is required")
+	}
+	if _, _, err := net.SplitHostPort(config.BackendAddress); err != nil {
+		return nil, fmt.Errorf("parse backend address: %w", err)
+	}
+	if config.BackendDatabase == "" {
+		return nil, errors.New("backend database is required")
+	}
+	if config.BackendUser == "" {
+		return nil, errors.New("backend user is required")
+	}
+	if config.ClientAuthMode != ClientAuthTrust {
+		return nil, fmt.Errorf("unsupported client authentication mode %q", config.ClientAuthMode)
 	}
 	if config.DialTimeout <= 0 {
 		return nil, errors.New("dial timeout must be greater than zero")
@@ -45,20 +71,30 @@ func NewServer(config Config, logger *slog.Logger) (*Server, error) {
 		return nil, fmt.Errorf("maximum message size must be between 8 and %d bytes", uint64(math.MaxInt32))
 	}
 
+	dialer := net.Dialer{Timeout: config.DialTimeout}
+	backendConfig, err := newBackendConfig(config, dialer.DialContext)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Server{
-		backendAddress: config.BackendAddress,
-		dialer: net.Dialer{
-			Timeout: config.DialTimeout,
-		},
-		logger:         logger,
-		maxMessageSize: uint32(config.MaxMessageSize),
-		protocolDebug:  config.ProtocolDebug,
+		backendAddress:  config.BackendAddress,
+		backendConfig:   backendConfig,
+		backendDatabase: config.BackendDatabase,
+		clientAuthMode:  config.ClientAuthMode,
+		dialer:          dialer,
+		logger:          logger,
+		maxMessageSize:  uint32(config.MaxMessageSize),
+		protocolDebug:   config.ProtocolDebug,
 	}, nil
 }
 
 func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	if listener == nil {
 		return errors.New("listener is required")
+	}
+	if err := s.validateListener(listener); err != nil {
+		return err
 	}
 
 	serveCtx, cancel := context.WithCancel(ctx)
@@ -101,14 +137,43 @@ func (s *Server) handleConnection(ctx context.Context, client net.Conn) {
 	s.logger.Info("client connected", "client", clientAddress)
 	defer s.logger.Info("client disconnected", "client", clientAddress)
 
-	backend, err := s.dialer.DialContext(ctx, "tcp", s.backendAddress)
-	if err != nil {
-		if ctx.Err() == nil {
-			s.logger.Error("connect to PostgreSQL", "client", clientAddress, "backend", s.backendAddress, "error", err)
-		}
-		return
+	if err := s.serveClient(ctx, client); err != nil && ctx.Err() == nil {
+		s.logger.Debug("client session stopped", "client", clientAddress, "error", err)
 	}
-	defer backend.Close()
+}
 
-	s.relay(ctx, client, backend)
+func (s *Server) validateListener(listener net.Listener) error {
+	if s.clientAuthMode != ClientAuthTrust {
+		return nil
+	}
+
+	address, ok := listener.Addr().(*net.TCPAddr)
+	if !ok || !address.IP.IsLoopback() {
+		return fmt.Errorf("client authentication mode %q requires a loopback TCP listener", s.clientAuthMode)
+	}
+	return nil
+}
+
+func newBackendConfig(config Config, dialFunc pgconn.DialFunc) (*pgconn.Config, error) {
+	backendURL := url.URL{
+		Scheme: "postgres",
+		Host:   config.BackendAddress,
+		Path:   config.BackendDatabase,
+	}
+	if config.BackendPassword == "" {
+		backendURL.User = url.User(config.BackendUser)
+	} else {
+		backendURL.User = url.UserPassword(config.BackendUser, config.BackendPassword)
+	}
+	query := backendURL.Query()
+	query.Set("sslmode", "disable")
+	backendURL.RawQuery = query.Encode()
+
+	backendConfig, err := pgconn.ParseConfig(backendURL.String())
+	if err != nil {
+		return nil, fmt.Errorf("parse backend configuration: %w", err)
+	}
+	backendConfig.ConnectTimeout = config.DialTimeout
+	backendConfig.DialFunc = dialFunc
+	return backendConfig, nil
 }

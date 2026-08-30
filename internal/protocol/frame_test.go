@@ -42,24 +42,98 @@ func TestReadStartupPacketFromFragmentedReads(t *testing.T) {
 
 func TestReadStartupPacketKinds(t *testing.T) {
 	tests := []struct {
-		name string
-		code uint32
-		kind StartupKind
+		name    string
+		code    uint32
+		payload []byte
+		kind    StartupKind
 	}{
 		{name: "SSL", code: sslRequestCode, kind: SSLRequest},
-		{name: "cancel", code: cancelRequestCode, kind: CancelRequest},
+		{name: "cancel", code: cancelRequestCode, payload: make([]byte, 8), kind: CancelRequest},
 		{name: "GSS encryption", code: gssENCRequestCode, kind: GSSENCRequest},
 		{name: "protocol version", code: 196608, kind: StartupMessage},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			packet, err := ReadStartupPacket(bytes.NewReader(startupPacket(test.code, nil)), testMaxMessageSize)
+			packet, err := ReadStartupPacket(bytes.NewReader(startupPacket(test.code, test.payload)), testMaxMessageSize)
 			if err != nil {
 				t.Fatalf("read startup packet: %v", err)
 			}
 			if packet.Kind() != test.kind {
 				t.Fatalf("kind = %q, want %q", packet.Kind(), test.kind)
+			}
+		})
+	}
+}
+
+func TestParseStartup(t *testing.T) {
+	packet, err := ReadStartupPacket(
+		bytes.NewReader(startupPacket(ProtocolVersion3, []byte("user\x00alice\x00database\x00app\x00application_name\x00test\x00\x00"))),
+		testMaxMessageSize,
+	)
+	if err != nil {
+		t.Fatalf("read startup packet: %v", err)
+	}
+
+	startup, err := ParseStartup(packet)
+	if err != nil {
+		t.Fatalf("parse startup packet: %v", err)
+	}
+	if startup.ProtocolVersion != ProtocolVersion3 {
+		t.Fatalf("protocol version = %d, want %d", startup.ProtocolVersion, ProtocolVersion3)
+	}
+	if startup.User != "alice" {
+		t.Fatalf("user = %q, want alice", startup.User)
+	}
+	if startup.Database != "app" {
+		t.Fatalf("database = %q, want app", startup.Database)
+	}
+	if startup.Parameters["application_name"] != "test" {
+		t.Fatalf("application_name = %q, want test", startup.Parameters["application_name"])
+	}
+}
+
+func TestParseStartupDefaultsDatabaseToUser(t *testing.T) {
+	packet, err := ReadStartupPacket(
+		bytes.NewReader(startupPacket(ProtocolVersion3, []byte("user\x00alice\x00\x00"))),
+		testMaxMessageSize,
+	)
+	if err != nil {
+		t.Fatalf("read startup packet: %v", err)
+	}
+
+	startup, err := ParseStartup(packet)
+	if err != nil {
+		t.Fatalf("parse startup packet: %v", err)
+	}
+	if startup.Database != "alice" {
+		t.Fatalf("database = %q, want alice", startup.Database)
+	}
+}
+
+func TestParseStartupRejectsInvalidMessages(t *testing.T) {
+	tests := []struct {
+		name      string
+		code      uint32
+		payload   []byte
+		targetErr error
+	}{
+		{name: "unsupported protocol", code: 196609, payload: []byte("user\x00alice\x00\x00"), targetErr: ErrUnsupportedProtocol},
+		{name: "missing user", code: ProtocolVersion3, payload: []byte("database\x00app\x00\x00"), targetErr: ErrInvalidStartupMessage},
+		{name: "missing list terminator", code: ProtocolVersion3, payload: []byte("user\x00alice\x00"), targetErr: ErrInvalidStartupMessage},
+		{name: "unterminated value", code: ProtocolVersion3, payload: []byte("user\x00alice"), targetErr: ErrInvalidStartupMessage},
+		{name: "duplicate parameter", code: ProtocolVersion3, payload: []byte("user\x00alice\x00user\x00bob\x00\x00"), targetErr: ErrInvalidStartupMessage},
+		{name: "data after terminator", code: ProtocolVersion3, payload: []byte("user\x00alice\x00\x00extra"), targetErr: ErrInvalidStartupMessage},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			packet, err := ReadStartupPacket(bytes.NewReader(startupPacket(test.code, test.payload)), testMaxMessageSize)
+			if err != nil {
+				t.Fatalf("read startup packet: %v", err)
+			}
+			if _, err := ParseStartup(packet); !errors.Is(err, test.targetErr) {
+				t.Fatalf("error = %v, want %v", err, test.targetErr)
 			}
 		})
 	}
@@ -144,6 +218,22 @@ func TestReadRejectsInvalidLengths(t *testing.T) {
 			data: append([]byte{'Q'}, uint32Bytes(1<<31)...),
 			read: func(data []byte) error {
 				_, err := ReadMessage(bytes.NewReader(data), ^uint32(0))
+				return err
+			},
+		},
+		{
+			name: "SSL request with payload",
+			data: startupPacket(sslRequestCode, []byte{0}),
+			read: func(data []byte) error {
+				_, err := ReadStartupPacket(bytes.NewReader(data), testMaxMessageSize)
+				return err
+			},
+		},
+		{
+			name: "short cancellation request",
+			data: startupPacket(cancelRequestCode, nil),
+			read: func(data []byte) error {
+				_, err := ReadStartupPacket(bytes.NewReader(data), testMaxMessageSize)
 				return err
 			},
 		},

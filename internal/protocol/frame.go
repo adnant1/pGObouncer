@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,9 +16,13 @@ const (
 )
 
 var (
-	ErrInvalidLength   = errors.New("invalid PostgreSQL message length")
-	ErrMessageTooLarge = errors.New("PostgreSQL message exceeds size limit")
+	ErrInvalidLength         = errors.New("invalid PostgreSQL message length")
+	ErrMessageTooLarge       = errors.New("PostgreSQL message exceeds size limit")
+	ErrInvalidStartupMessage = errors.New("invalid PostgreSQL startup message")
+	ErrUnsupportedProtocol   = errors.New("unsupported PostgreSQL protocol version")
 )
+
+const ProtocolVersion3 uint32 = 196608
 
 type StartupKind string
 
@@ -35,6 +40,13 @@ type StartupPacket struct {
 	data []byte
 	kind StartupKind
 	code uint32
+}
+
+type Startup struct {
+	ProtocolVersion uint32
+	User            string
+	Database        string
+	Parameters      map[string]string
 }
 
 func ReadStartupPacket(reader io.Reader, maxSize uint32) (StartupPacket, error) {
@@ -55,9 +67,13 @@ func ReadStartupPacket(reader io.Reader, maxSize uint32) (StartupPacket, error) 
 	}
 
 	code := binary.BigEndian.Uint32(data[lengthFieldSize : lengthFieldSize+startupCodeSize])
+	kind := startupKind(code)
+	if err := validateStartupPacketSize(kind, length); err != nil {
+		return StartupPacket{}, err
+	}
 	return StartupPacket{
 		data: data,
-		kind: startupKind(code),
+		kind: kind,
 		code: code,
 	}, nil
 }
@@ -80,6 +96,37 @@ func (p StartupPacket) WriteTo(writer io.Writer) (int64, error) {
 		return int64(written), fmt.Errorf("write startup packet: %w", err)
 	}
 	return int64(written), nil
+}
+
+func ParseStartup(packet StartupPacket) (Startup, error) {
+	if packet.Kind() != StartupMessage {
+		return Startup{}, fmt.Errorf("%w: packet kind is %s", ErrInvalidStartupMessage, packet.Kind())
+	}
+	if packet.Code() != ProtocolVersion3 {
+		return Startup{}, fmt.Errorf("%w: got %d, want %d", ErrUnsupportedProtocol, packet.Code(), ProtocolVersion3)
+	}
+
+	payload := packet.data[lengthFieldSize+startupCodeSize:]
+	parameters, err := parseStartupParameters(payload)
+	if err != nil {
+		return Startup{}, err
+	}
+
+	user := parameters["user"]
+	if user == "" {
+		return Startup{}, fmt.Errorf("%w: user parameter is required", ErrInvalidStartupMessage)
+	}
+	database := parameters["database"]
+	if database == "" {
+		database = user
+	}
+
+	return Startup{
+		ProtocolVersion: packet.Code(),
+		User:            user,
+		Database:        database,
+		Parameters:      parameters,
+	}, nil
 }
 
 type Message struct {
@@ -150,6 +197,59 @@ func startupKind(code uint32) StartupKind {
 	default:
 		return StartupMessage
 	}
+}
+
+func validateStartupPacketSize(kind StartupKind, size uint32) error {
+	var expectedSize uint32
+	switch kind {
+	case SSLRequest, GSSENCRequest:
+		expectedSize = 8
+	case CancelRequest:
+		expectedSize = 16
+	default:
+		return nil
+	}
+	if size != expectedSize {
+		return fmt.Errorf("%w: %s has size %d, want %d", ErrInvalidLength, kind, size, expectedSize)
+	}
+	return nil
+}
+
+func parseStartupParameters(payload []byte) (map[string]string, error) {
+	parameters := make(map[string]string)
+	for len(payload) > 0 {
+		if payload[0] == 0 {
+			if len(payload) != 1 {
+				return nil, fmt.Errorf("%w: data follows parameter terminator", ErrInvalidStartupMessage)
+			}
+			return parameters, nil
+		}
+
+		name, remaining, ok := readCString(payload)
+		if !ok || name == "" {
+			return nil, fmt.Errorf("%w: parameter name is not terminated or is empty", ErrInvalidStartupMessage)
+		}
+		value, remaining, ok := readCString(remaining)
+		if !ok {
+			return nil, fmt.Errorf("%w: value for parameter %q is not terminated", ErrInvalidStartupMessage, name)
+		}
+		if _, exists := parameters[name]; exists {
+			return nil, fmt.Errorf("%w: duplicate parameter %q", ErrInvalidStartupMessage, name)
+		}
+
+		parameters[name] = value
+		payload = remaining
+	}
+
+	return nil, fmt.Errorf("%w: parameter list has no terminator", ErrInvalidStartupMessage)
+}
+
+func readCString(data []byte) (string, []byte, bool) {
+	terminator := bytes.IndexByte(data, 0)
+	if terminator < 0 {
+		return "", nil, false
+	}
+	return string(data[:terminator]), data[terminator+1:], true
 }
 
 func writeFull(writer io.Writer, data []byte) (int, error) {

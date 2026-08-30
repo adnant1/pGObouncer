@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/adnant1/pgobouncer/internal/protocol"
+	"github.com/jackc/pgx/v5/pgproto3"
 )
 
 func TestServerForwardsTraffic(t *testing.T) {
@@ -89,10 +90,7 @@ func TestServerShutdownClosesActiveConnections(t *testing.T) {
 	backendAddress, stopBackend := startProtocolBackend(t)
 	defer stopBackend()
 
-	server, err := NewServer(Config{
-		BackendAddress: backendAddress,
-		DialTimeout:    time.Second,
-	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	server, err := NewServer(testServerConfig(backendAddress), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("create server: %v", err)
 	}
@@ -133,8 +131,8 @@ func TestServerShutdownClosesActiveConnections(t *testing.T) {
 	}
 }
 
-func TestServerSwitchesToRawRelayAfterSSLIsAccepted(t *testing.T) {
-	backendAddress, stopBackend := startSSLBackend(t)
+func TestServerRejectsClientSSLAndContinuesStartup(t *testing.T) {
+	backendAddress, stopBackend := startProtocolBackend(t)
 	defer stopBackend()
 
 	proxyAddress, stopProxy := startTestServer(t, backendAddress)
@@ -153,33 +151,141 @@ func TestServerSwitchesToRawRelayAfterSSLIsAccepted(t *testing.T) {
 	if _, err := io.ReadFull(connection, response); err != nil {
 		t.Fatalf("read SSL response: %v", err)
 	}
-	if response[0] != 'S' {
-		t.Fatalf("SSL response = %q, want S", response[0])
+	if response[0] != 'N' {
+		t.Fatalf("SSL response = %q, want N", response[0])
 	}
 
-	// These bytes are deliberately not valid PostgreSQL frames. Once encryption
-	// starts, pGObouncer must forward the opaque TLS stream without parsing it.
-	encryptedBytes := []byte{0x16, 0x03, 0x03, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef}
-	if _, err := connection.Write(encryptedBytes); err != nil {
-		t.Fatalf("write encrypted bytes: %v", err)
+	if err := writeTestStartup(connection); err != nil {
+		t.Fatalf("write startup packet: %v", err)
 	}
-	received := make([]byte, len(encryptedBytes))
+	if err := readUntilReadyForQuery(connection); err != nil {
+		t.Fatalf("complete startup: %v", err)
+	}
+
+	query := wireMessage('Q', []byte("select 1\x00"))
+	if _, err := connection.Write(query); err != nil {
+		t.Fatalf("write query: %v", err)
+	}
+	received := make([]byte, len(query))
 	if _, err := io.ReadFull(connection, received); err != nil {
-		t.Fatalf("read encrypted bytes: %v", err)
+		t.Fatalf("read query response: %v", err)
 	}
-	if !bytes.Equal(received, encryptedBytes) {
-		t.Fatalf("received %v, want %v", received, encryptedBytes)
+	if !bytes.Equal(received, query) {
+		t.Fatalf("received %v, want %v", received, query)
+	}
+}
+
+func TestClientStartupUsesAuthenticatedBackendMetadata(t *testing.T) {
+	backendAddress, stopBackend := startProtocolBackend(t)
+	defer stopBackend()
+
+	proxyAddress, stopProxy := startTestServer(t, backendAddress)
+	defer stopProxy()
+
+	connection, err := net.Dial("tcp", proxyAddress)
+	if err != nil {
+		t.Fatalf("connect to proxy: %v", err)
+	}
+	defer connection.Close()
+	if err := writeTestStartup(connection); err != nil {
+		t.Fatalf("write startup packet: %v", err)
+	}
+
+	frontend := pgproto3.NewFrontend(connection, connection)
+	var authenticated, receivedParameter, receivedKey bool
+	for {
+		message, err := frontend.Receive()
+		if err != nil {
+			t.Fatalf("receive startup response: %v", err)
+		}
+
+		switch message := message.(type) {
+		case *pgproto3.AuthenticationOk:
+			authenticated = true
+		case *pgproto3.ParameterStatus:
+			if message.Name == "server_version" && message.Value == "test" {
+				receivedParameter = true
+			}
+		case *pgproto3.BackendKeyData:
+			receivedKey = message.ProcessID == 1234 && bytes.Equal(message.SecretKey, []byte{0, 0, 0, 1})
+		case *pgproto3.ReadyForQuery:
+			if message.TxStatus != 'I' {
+				t.Fatalf("transaction status = %q, want I", message.TxStatus)
+			}
+			if !authenticated || !receivedParameter || !receivedKey {
+				t.Fatalf("startup metadata incomplete: auth=%t parameter=%t key=%t", authenticated, receivedParameter, receivedKey)
+			}
+			return
+		}
+	}
+}
+
+func TestServerReturnsProtocolErrorForInvalidStartup(t *testing.T) {
+	backendAddress, stopBackend := startProtocolBackend(t)
+	defer stopBackend()
+
+	proxyAddress, stopProxy := startTestServer(t, backendAddress)
+	defer stopProxy()
+
+	connection, err := net.Dial("tcp", proxyAddress)
+	if err != nil {
+		t.Fatalf("connect to proxy: %v", err)
+	}
+	defer connection.Close()
+	if _, err := connection.Write(wireStartupPacket(196609, []byte("user\x00test-client\x00\x00"))); err != nil {
+		t.Fatalf("write invalid startup packet: %v", err)
+	}
+
+	frontend := pgproto3.NewFrontend(connection, connection)
+	message, err := frontend.Receive()
+	if err != nil {
+		t.Fatalf("receive startup error: %v", err)
+	}
+	errorResponse, ok := message.(*pgproto3.ErrorResponse)
+	if !ok {
+		t.Fatalf("startup response type = %T, want ErrorResponse", message)
+	}
+	if errorResponse.Code != protocolViolationCode {
+		t.Fatalf("error code = %s, want %s", errorResponse.Code, protocolViolationCode)
+	}
+}
+
+func TestServerForwardsCancellationWithoutBackendStartup(t *testing.T) {
+	backendAddress, cancellation, stopBackend := startCancellationBackend(t)
+	defer stopBackend()
+
+	proxyAddress, stopProxy := startTestServer(t, backendAddress)
+	defer stopProxy()
+
+	connection, err := net.Dial("tcp", proxyAddress)
+	if err != nil {
+		t.Fatalf("connect to proxy: %v", err)
+	}
+	defer connection.Close()
+
+	payload := make([]byte, 8)
+	binary.BigEndian.PutUint32(payload, 1234)
+	binary.BigEndian.PutUint32(payload[4:], 5678)
+	if _, err := connection.Write(wireStartupPacket(80877102, payload)); err != nil {
+		t.Fatalf("write cancellation request: %v", err)
+	}
+
+	select {
+	case packet := <-cancellation:
+		if packet.Kind() != protocol.CancelRequest || packet.Size() != 16 {
+			t.Fatalf("forwarded packet kind=%q size=%d", packet.Kind(), packet.Size())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("backend did not receive cancellation request")
 	}
 }
 
 func TestProtocolDebugLoggingExcludesMessagePayloads(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	server, err := NewServer(Config{
-		BackendAddress: "127.0.0.1:5432",
-		DialTimeout:    time.Second,
-		ProtocolDebug:  true,
-	}, logger)
+	config := testServerConfig("127.0.0.1:5432")
+	config.ProtocolDebug = true
+	server, err := NewServer(config, logger)
 	if err != nil {
 		t.Fatalf("create server: %v", err)
 	}
@@ -211,16 +317,21 @@ func TestProtocolDebugLoggingExcludesMessagePayloads(t *testing.T) {
 
 func TestNewServerValidatesConfiguration(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	validConfig := testServerConfig("127.0.0.1:5432")
 
 	tests := []struct {
 		name   string
 		config Config
 		logger *slog.Logger
 	}{
-		{name: "missing backend", config: Config{DialTimeout: time.Second}, logger: logger},
-		{name: "invalid timeout", config: Config{BackendAddress: "127.0.0.1:5432"}, logger: logger},
-		{name: "missing logger", config: Config{BackendAddress: "127.0.0.1:5432", DialTimeout: time.Second}},
-		{name: "message size too small", config: Config{BackendAddress: "127.0.0.1:5432", DialTimeout: time.Second, MaxMessageSize: 7}, logger: logger},
+		{name: "missing backend", config: configWith(validConfig, func(config *Config) { config.BackendAddress = "" }), logger: logger},
+		{name: "invalid backend", config: configWith(validConfig, func(config *Config) { config.BackendAddress = "invalid" }), logger: logger},
+		{name: "missing database", config: configWith(validConfig, func(config *Config) { config.BackendDatabase = "" }), logger: logger},
+		{name: "missing user", config: configWith(validConfig, func(config *Config) { config.BackendUser = "" }), logger: logger},
+		{name: "invalid client auth", config: configWith(validConfig, func(config *Config) { config.ClientAuthMode = "invalid" }), logger: logger},
+		{name: "invalid timeout", config: configWith(validConfig, func(config *Config) { config.DialTimeout = 0 }), logger: logger},
+		{name: "missing logger", config: validConfig},
+		{name: "message size too small", config: configWith(validConfig, func(config *Config) { config.MaxMessageSize = 7 }), logger: logger},
 	}
 
 	for _, test := range tests {
@@ -232,13 +343,29 @@ func TestNewServerValidatesConfiguration(t *testing.T) {
 	}
 }
 
+func TestTrustAuthenticationRejectsNonLoopbackListener(t *testing.T) {
+	server, err := NewServer(
+		testServerConfig("127.0.0.1:5432"),
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+	)
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	listener, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+
+	if err := server.Serve(context.Background(), listener); err == nil {
+		t.Fatal("Serve accepted trust authentication on a non-loopback listener")
+	}
+}
+
 func startTestServer(t *testing.T, backendAddress string) (string, func()) {
 	t.Helper()
 
-	server, err := NewServer(Config{
-		BackendAddress: backendAddress,
-		DialTimeout:    time.Second,
-	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	server, err := NewServer(testServerConfig(backendAddress), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("create server: %v", err)
 	}
@@ -300,11 +427,13 @@ func startProtocolBackend(t *testing.T) (string, func()) {
 					}
 					return
 				}
-				startupResponses := append(
-					wireMessage('R', []byte{0, 0, 0, 0}),
-					wireMessage('Z', []byte{'I'})...,
-				)
-				if _, err := connection.Write(startupResponses); err != nil {
+				if err := writeBackendMessages(
+					connection,
+					&pgproto3.AuthenticationOk{},
+					&pgproto3.ParameterStatus{Name: "server_version", Value: "test"},
+					&pgproto3.BackendKeyData{ProcessID: 1234, SecretKey: []byte{0, 0, 0, 1}},
+					&pgproto3.ReadyForQuery{TxStatus: 'I'},
+				); err != nil {
 					if ctx.Err() == nil {
 						t.Errorf("backend: write startup responses: %v", err)
 					}
@@ -340,14 +469,15 @@ func startProtocolBackend(t *testing.T) (string, func()) {
 	return listener.Addr().String(), stop
 }
 
-func startSSLBackend(t *testing.T) (string, func()) {
+func startCancellationBackend(t *testing.T) (string, <-chan protocol.StartupPacket, func()) {
 	t.Helper()
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("start SSL backend: %v", err)
+		t.Fatalf("start cancellation backend: %v", err)
 	}
 
+	packetResult := make(chan protocol.StartupPacket, 1)
 	backendDone := make(chan struct{})
 	go func() {
 		defer close(backendDone)
@@ -359,18 +489,10 @@ func startSSLBackend(t *testing.T) (string, func()) {
 
 		packet, err := protocol.ReadStartupPacket(connection, 1024)
 		if err != nil {
-			t.Errorf("SSL backend: read request: %v", err)
+			t.Errorf("cancellation backend: read request: %v", err)
 			return
 		}
-		if packet.Kind() != protocol.SSLRequest {
-			t.Errorf("SSL backend: request kind = %q, want %q", packet.Kind(), protocol.SSLRequest)
-			return
-		}
-		if _, err := connection.Write([]byte{'S'}); err != nil {
-			t.Errorf("SSL backend: write response: %v", err)
-			return
-		}
-		_, _ = io.Copy(connection, connection)
+		packetResult <- packet
 	}()
 
 	stop := func() {
@@ -378,11 +500,11 @@ func startSSLBackend(t *testing.T) (string, func()) {
 		select {
 		case <-backendDone:
 		case <-time.After(time.Second):
-			t.Error("SSL backend did not stop")
+			t.Error("cancellation backend did not stop")
 		}
 	}
 
-	return listener.Addr().String(), stop
+	return listener.Addr().String(), packetResult, stop
 }
 
 func openTestClient(address string) (net.Conn, error) {
@@ -391,19 +513,51 @@ func openTestClient(address string) (net.Conn, error) {
 		return nil, fmt.Errorf("connect to proxy: %w", err)
 	}
 
-	startup := wireStartupPacket(196608, []byte("user\x00test\x00database\x00test\x00\x00"))
-	if _, err := connection.Write(startup); err != nil {
+	if err := writeTestStartup(connection); err != nil {
 		connection.Close()
-		return nil, fmt.Errorf("write startup packet: %w", err)
+		return nil, err
 	}
-	for range 2 {
-		if _, err := protocol.ReadMessage(connection, 1024); err != nil {
-			connection.Close()
-			return nil, fmt.Errorf("read startup response: %w", err)
-		}
+	if err := readUntilReadyForQuery(connection); err != nil {
+		connection.Close()
+		return nil, err
 	}
 
 	return connection, nil
+}
+
+func writeTestStartup(connection net.Conn) error {
+	startup := wireStartupPacket(protocol.ProtocolVersion3, []byte("user\x00test-client\x00database\x00test\x00\x00"))
+	if _, err := connection.Write(startup); err != nil {
+		return fmt.Errorf("write startup packet: %w", err)
+	}
+	return nil
+}
+
+func readUntilReadyForQuery(connection net.Conn) error {
+	for {
+		message, err := protocol.ReadMessage(connection, 1024)
+		if err != nil {
+			return fmt.Errorf("read startup response: %w", err)
+		}
+		if message.Type() == 'Z' {
+			return nil
+		}
+	}
+}
+
+func testServerConfig(backendAddress string) Config {
+	return Config{
+		BackendAddress:  backendAddress,
+		BackendDatabase: "test",
+		BackendUser:     "backend-user",
+		ClientAuthMode:  ClientAuthTrust,
+		DialTimeout:     time.Second,
+	}
+}
+
+func configWith(config Config, change func(*Config)) Config {
+	change(&config)
+	return config
 }
 
 func wireStartupPacket(code uint32, payload []byte) []byte {

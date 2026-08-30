@@ -4,42 +4,148 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestPostgreSQLThroughProxy(t *testing.T) {
-	backendURL := integrationDatabaseURL()
-	backendConfig, err := pgx.ParseConfig(backendURL)
-	if err != nil {
-		t.Fatalf("parse integration database URL: %v", err)
-	}
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyAddress := startIntegrationProxy(t, integrationProxyConfig(backendConfig))
+	baseClientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	backendConnection, err := pgx.ConnectConfig(ctx, backendConfig)
+	const clientCount = 5
+	var clients sync.WaitGroup
+	for clientNumber := range clientCount {
+		clients.Go(func() {
+			clientConfig := baseClientConfig.Copy()
+			clientConfig.User = fmt.Sprintf("client-%d", clientNumber)
+			clientConfig.Password = "client-password-is-not-used"
+
+			connection, err := pgx.ConnectConfig(ctx, clientConfig)
+			if err != nil {
+				t.Errorf("client %d: connect through proxy: %v", clientNumber, err)
+				return
+			}
+			defer connection.Close(ctx)
+
+			var backendUser, backendDatabase string
+			if err := connection.QueryRow(
+				ctx,
+				"select current_user, current_database()",
+				pgx.QueryExecModeSimpleProtocol,
+			).Scan(&backendUser, &backendDatabase); err != nil {
+				t.Errorf("client %d: simple query through proxy: %v", clientNumber, err)
+				return
+			}
+			if backendUser != backendConfig.User {
+				t.Errorf("client %d: backend user = %q, want %q", clientNumber, backendUser, backendConfig.User)
+				return
+			}
+			if backendDatabase != backendConfig.Database {
+				t.Errorf("client %d: backend database = %q, want %q", clientNumber, backendDatabase, backendConfig.Database)
+				return
+			}
+
+			var extendedAnswer int
+			if err := connection.QueryRow(ctx, "select $1::int", 42).Scan(&extendedAnswer); err != nil {
+				t.Errorf("client %d: extended query through proxy: %v", clientNumber, err)
+				return
+			}
+			if extendedAnswer != 42 {
+				t.Errorf("client %d: extended query returned %d, want 42", clientNumber, extendedAnswer)
+			}
+		})
+	}
+	clients.Wait()
+}
+
+func TestProxyRejectsUnconfiguredClientDatabase(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyAddress := startIntegrationProxy(t, integrationProxyConfig(backendConfig))
+
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+	clientConfig.User = "application-user"
+	clientConfig.Database = "unconfigured-database"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := pgx.ConnectConfig(ctx, clientConfig)
+	assertPostgreSQLErrorCode(t, err, invalidCatalogCode)
+}
+
+func TestProxyReportsBackendAuthenticationFailure(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.BackendPassword = "incorrect-backend-password"
+	proxyAddress := startIntegrationProxy(t, proxyConfig)
+
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+	clientConfig.User = "application-user"
+	clientConfig.Password = "client-password-is-not-used"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := pgx.ConnectConfig(ctx, clientConfig)
+	assertPostgreSQLErrorCode(t, err, "28P01")
+}
+
+func integrationBackendConfig(t *testing.T) *pgx.ConnConfig {
+	t.Helper()
+
+	config, err := pgx.ParseConfig(integrationDatabaseURL())
+	if err != nil {
+		t.Fatalf("parse integration database URL: %v", err)
+	}
+	return config
+}
+
+func requireIntegrationBackend(t *testing.T, config *pgx.ConnConfig) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	connection, err := pgx.ConnectConfig(ctx, config)
 	if err != nil {
 		t.Fatalf("connect to integration PostgreSQL instance: %v; start it with docker start pgobouncer-postgres", err)
 	}
-	backendConnection.Close(ctx)
+	connection.Close(ctx)
+}
 
-	server, err := NewServer(Config{
-		BackendAddress: net.JoinHostPort(backendConfig.Host, fmt.Sprint(backendConfig.Port)),
-		DialTimeout:    time.Second,
-	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+func integrationProxyConfig(backendConfig *pgx.ConnConfig) Config {
+	return Config{
+		BackendAddress:  net.JoinHostPort(backendConfig.Host, strconv.Itoa(int(backendConfig.Port))),
+		BackendDatabase: backendConfig.Database,
+		BackendUser:     backendConfig.User,
+		BackendPassword: backendConfig.Password,
+		ClientAuthMode:  ClientAuthTrust,
+		DialTimeout:     time.Second,
+	}
+}
+
+func startIntegrationProxy(t *testing.T, config Config) string {
+	t.Helper()
+
+	server, err := NewServer(config, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("create proxy: %v", err)
 	}
-
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -52,58 +158,48 @@ func TestPostgreSQLThroughProxy(t *testing.T) {
 	}()
 	t.Cleanup(func() {
 		stopProxy()
-		if err := <-serveResult; err != nil {
-			t.Errorf("serve returned an error: %v", err)
+		select {
+		case err := <-serveResult:
+			if err != nil {
+				t.Errorf("serve returned an error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("proxy did not stop after cancellation")
 		}
 	})
+	return listener.Addr().String()
+}
 
-	const clientCount = 5
-	var clients sync.WaitGroup
-	for clientNumber := range clientCount {
-		clients.Add(1)
-		go func() {
-			defer clients.Done()
+func integrationClientConfig(t *testing.T, backendConfig *pgx.ConnConfig, proxyAddress string) *pgx.ConnConfig {
+	t.Helper()
 
-			clientConfig := backendConfig.Copy()
-			host, port, err := net.SplitHostPort(listener.Addr().String())
-			if err != nil {
-				t.Errorf("client %d: parse proxy address: %v", clientNumber, err)
-				return
-			}
-			clientConfig.Host = host
-			if _, err := fmt.Sscan(port, &clientConfig.Port); err != nil {
-				t.Errorf("client %d: parse proxy port: %v", clientNumber, err)
-				return
-			}
-
-			connection, err := pgx.ConnectConfig(ctx, clientConfig)
-			if err != nil {
-				t.Errorf("client %d: connect through proxy: %v", clientNumber, err)
-				return
-			}
-			defer connection.Close(ctx)
-
-			var simpleAnswer int
-			if err := connection.QueryRow(ctx, "select 21 * 2", pgx.QueryExecModeSimpleProtocol).Scan(&simpleAnswer); err != nil {
-				t.Errorf("client %d: simple query through proxy: %v", clientNumber, err)
-				return
-			}
-			if simpleAnswer != 42 {
-				t.Errorf("client %d: simple query returned %d, want 42", clientNumber, simpleAnswer)
-				return
-			}
-
-			var extendedAnswer int
-			if err := connection.QueryRow(ctx, "select $1::int", 42).Scan(&extendedAnswer); err != nil {
-				t.Errorf("client %d: extended query through proxy: %v", clientNumber, err)
-				return
-			}
-			if extendedAnswer != 42 {
-				t.Errorf("client %d: extended query returned %d, want 42", clientNumber, extendedAnswer)
-			}
-		}()
+	clientConfig := backendConfig.Copy()
+	host, portText, err := net.SplitHostPort(proxyAddress)
+	if err != nil {
+		t.Fatalf("parse proxy address: %v", err)
 	}
-	clients.Wait()
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil {
+		t.Fatalf("parse proxy port: %v", err)
+	}
+	clientConfig.Host = host
+	clientConfig.Port = uint16(port)
+	return clientConfig
+}
+
+func assertPostgreSQLErrorCode(t *testing.T, err error, expectedCode string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("connection succeeded, want PostgreSQL error %s", expectedCode)
+	}
+
+	var postgresError *pgconn.PgError
+	if !errors.As(err, &postgresError) {
+		t.Fatalf("error = %v, want PostgreSQL error %s", err, expectedCode)
+	}
+	if postgresError.Code != expectedCode {
+		t.Fatalf("PostgreSQL error code = %s, want %s: %v", postgresError.Code, expectedCode, postgresError)
+	}
 }
 
 func integrationDatabaseURL() string {
