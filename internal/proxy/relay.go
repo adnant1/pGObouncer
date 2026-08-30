@@ -13,6 +13,8 @@ import (
 
 var errSessionFeatureNotSupported = errors.New("session-bound protocol feature is not supported")
 
+const maxPendingMessagesWhileWaiting = 64
+
 type backendRelayState struct {
 	latestMessage    uint64
 	completedMessage uint64
@@ -80,9 +82,15 @@ func (r *requestedMessageReader) stop() {
 	<-r.done
 }
 
-func (s *Server) relayTransactions(ctx context.Context, client net.Conn) error {
-	clientReader := newRequestedMessageReader(client, s.maxMessageSize)
-	clientReader.request()
+func (s *Server) relayTransactions(
+	ctx context.Context,
+	client net.Conn,
+	clientReader *requestedMessageReader,
+	clientReadOutstanding bool,
+) error {
+	if !clientReadOutstanding {
+		clientReader.request()
+	}
 	defer func() {
 		_ = client.Close()
 		clientReader.stop()
@@ -144,10 +152,19 @@ func (s *Server) relayTransactions(ctx context.Context, client net.Conn) error {
 			}
 
 			if backend == nil {
+				var pendingClientMessages []protocol.Message
+				var endedClientResult *messageReadResult
+				var clientReadOutstanding bool
 				var err error
-				backend, err = s.backendPool.acquire(ctx, s.maxMessageSize)
+				backend, pendingClientMessages, endedClientResult, clientReadOutstanding, err = s.acquireBackendWhileWatchingClient(ctx, clientReader)
+				if endedClientResult != nil {
+					if errors.Is(endedClientResult.err, io.EOF) || endedClientResult.message.Type() == 'X' {
+						return nil
+					}
+					return fmt.Errorf("read client while waiting for backend: %w", endedClientResult.err)
+				}
 				if err != nil {
-					code, message := clientBackendError(err)
+					code, message := clientPoolError(err)
 					s.sendClientFatalError(client, code, message)
 					return err
 				}
@@ -155,6 +172,30 @@ func (s *Server) relayTransactions(ctx context.Context, client net.Conn) error {
 				backendReader = newRequestedMessageReader(backend.connection, s.maxMessageSize)
 				backendResults = backendReader.results
 				backendReader.request()
+
+				messages := []protocol.Message{message}
+				messages = append(messages, pendingClientMessages...)
+				for _, pendingMessage := range messages {
+					if err := validateTransactionMessage(pendingMessage); err != nil {
+						discardBackend()
+						code := protocolViolationCode
+						if errors.Is(err, errSessionFeatureNotSupported) {
+							code = featureNotSupportedCode
+						}
+						s.sendClientFatalError(client, code, err.Error())
+						return err
+					}
+					state.forwarded(pendingMessage.Type())
+					if _, err := pendingMessage.WriteTo(backend.connection); err != nil {
+						discardBackend()
+						return fmt.Errorf("forward client message: %w", err)
+					}
+					s.logMessage("proxy_to_backend", pendingMessage)
+				}
+				if !clientReadOutstanding {
+					clientReader.request()
+				}
+				continue
 			}
 
 			state.forwarded(message.Type())
@@ -201,6 +242,69 @@ func (s *Server) relayTransactions(ctx context.Context, client net.Conn) error {
 			backendReader.request()
 		}
 	}
+}
+
+type backendAcquireResult struct {
+	backend *establishedBackend
+	err     error
+}
+
+func (s *Server) acquireBackendWhileWatchingClient(
+	ctx context.Context,
+	clientReader *requestedMessageReader,
+) (*establishedBackend, []protocol.Message, *messageReadResult, bool, error) {
+	acquireCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	acquireResult := make(chan backendAcquireResult, 1)
+	go func() {
+		backend, err := s.acquireBackend(acquireCtx)
+		acquireResult <- backendAcquireResult{backend: backend, err: err}
+	}()
+
+	pendingMessages := make([]protocol.Message, 0, 8)
+	pendingBytes := 0
+	clientReadOutstanding := true
+	clientReader.request()
+	for {
+		select {
+		case result := <-acquireResult:
+			return result.backend, pendingMessages, nil, clientReadOutstanding, result.err
+		case clientResult := <-clientReader.results:
+			clientReadOutstanding = false
+			if clientConnectionEnded(clientResult) {
+				cancel()
+				result := <-acquireResult
+				if result.backend != nil {
+					s.backendPool.release(result.backend)
+				}
+				return nil, nil, &clientResult, false, nil
+			}
+
+			pendingMessages = append(pendingMessages, clientResult.message)
+			pendingBytes += clientResult.message.Size()
+			if len(pendingMessages) < maxPendingMessagesWhileWaiting && pendingBytes < int(s.maxMessageSize) {
+				clientReader.request()
+				clientReadOutstanding = true
+			}
+		}
+	}
+}
+
+func clientConnectionEnded(result messageReadResult) bool {
+	if result.err != nil {
+		return true
+	}
+	return result.message.Type() == 'X' && validateTransactionMessage(result.message) == nil
+}
+
+func clientPoolError(err error) (string, string) {
+	if errors.Is(err, errPoolQueueFull) {
+		return tooManyConnectionsCode, "pGObouncer backend wait queue is full"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return queryCanceledCode, "pGObouncer backend acquisition timed out"
+	}
+	return clientBackendError(err)
 }
 
 func validateTransactionMessage(message protocol.Message) error {

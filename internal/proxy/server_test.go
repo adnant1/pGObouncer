@@ -331,6 +331,9 @@ func TestNewServerValidatesConfiguration(t *testing.T) {
 		{name: "invalid client auth", config: configWith(validConfig, func(config *Config) { config.ClientAuthMode = "invalid" }), logger: logger},
 		{name: "invalid timeout", config: configWith(validConfig, func(config *Config) { config.DialTimeout = 0 }), logger: logger},
 		{name: "invalid maximum backends", config: configWith(validConfig, func(config *Config) { config.MaxBackends = 0 }), logger: logger},
+		{name: "invalid maximum clients", config: configWith(validConfig, func(config *Config) { config.MaxClients = 0 }), logger: logger},
+		{name: "invalid maximum waiters", config: configWith(validConfig, func(config *Config) { config.MaxPoolWaiters = 0 }), logger: logger},
+		{name: "invalid acquisition timeout", config: configWith(validConfig, func(config *Config) { config.PoolAcquireTimeout = 0 }), logger: logger},
 		{name: "missing logger", config: validConfig},
 		{name: "message size too small", config: configWith(validConfig, func(config *Config) { config.MaxMessageSize = 7 }), logger: logger},
 	}
@@ -361,6 +364,75 @@ func TestTrustAuthenticationRejectsNonLoopbackListener(t *testing.T) {
 	if err := server.Serve(context.Background(), listener); err == nil {
 		t.Fatal("Serve accepted trust authentication on a non-loopback listener")
 	}
+}
+
+func TestServerRejectsConnectionsAboveClientLimit(t *testing.T) {
+	backendAddress, stopBackend := startProtocolBackend(t)
+	defer stopBackend()
+	config := testServerConfig(backendAddress)
+	config.MaxClients = 1
+	server, err := NewServer(config, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	serveResult := make(chan error, 1)
+	go func() {
+		serveResult <- server.Serve(ctx, listener)
+	}()
+	defer func() {
+		cancel()
+		if err := <-serveResult; err != nil {
+			t.Errorf("serve returned an error: %v", err)
+		}
+	}()
+
+	first, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("connect first client: %v", err)
+	}
+	defer first.Close()
+	waitForActiveClients(t, server, 1)
+
+	second, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("connect second client: %v", err)
+	}
+	defer second.Close()
+	if err := writeTestStartup(second); err != nil {
+		t.Fatalf("write second client startup: %v", err)
+	}
+	frontend := pgproto3.NewFrontend(second, second)
+	message, err := frontend.Receive()
+	if err != nil {
+		t.Fatalf("receive connection limit error: %v", err)
+	}
+	errorResponse, ok := message.(*pgproto3.ErrorResponse)
+	if !ok {
+		t.Fatalf("connection limit response type = %T, want ErrorResponse", message)
+	}
+	if errorResponse.Code != tooManyConnectionsCode {
+		t.Fatalf("connection limit code = %s, want %s", errorResponse.Code, tooManyConnectionsCode)
+	}
+	if stats := server.Stats(); stats.ActiveClients != 1 {
+		t.Fatalf("active clients = %d, want 1", stats.ActiveClients)
+	}
+}
+
+func waitForActiveClients(t *testing.T, server *Server, expected int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if server.Stats().ActiveClients == expected {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("active clients = %d, want %d", server.Stats().ActiveClients, expected)
 }
 
 func startTestServer(t *testing.T, backendAddress string) (string, func()) {
@@ -558,12 +630,15 @@ func readUntilReadyForQuery(connection net.Conn) error {
 
 func testServerConfig(backendAddress string) Config {
 	return Config{
-		BackendAddress:  backendAddress,
-		BackendDatabase: "test",
-		BackendUser:     "backend-user",
-		ClientAuthMode:  ClientAuthTrust,
-		DialTimeout:     time.Second,
-		MaxBackends:     10,
+		BackendAddress:     backendAddress,
+		BackendDatabase:    "test",
+		BackendUser:        "backend-user",
+		ClientAuthMode:     ClientAuthTrust,
+		DialTimeout:        time.Second,
+		MaxBackends:        10,
+		MaxClients:         20,
+		MaxPoolWaiters:     20,
+		PoolAcquireTimeout: time.Second,
 	}
 }
 

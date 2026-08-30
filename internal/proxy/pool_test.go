@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -15,7 +16,7 @@ import (
 
 func TestBackendPoolLazilyCreatesAndReusesConnection(t *testing.T) {
 	connector := newPoolTestConnector(t)
-	pool := newBackendPool(2, time.Second, connector.connect)
+	pool := newBackendPool(2, 10, time.Second, connector.connect)
 	defer pool.close()
 
 	first, err := pool.acquire(context.Background(), 1024)
@@ -45,7 +46,7 @@ func TestBackendPoolLazilyCreatesAndReusesConnection(t *testing.T) {
 
 func TestBackendPoolEnforcesExclusiveMaximum(t *testing.T) {
 	connector := newPoolTestConnector(t)
-	pool := newBackendPool(1, time.Second, connector.connect)
+	pool := newBackendPool(1, 10, time.Second, connector.connect)
 	defer pool.close()
 
 	first, err := pool.acquire(context.Background(), 1024)
@@ -88,7 +89,7 @@ func TestBackendPoolEnforcesExclusiveMaximum(t *testing.T) {
 
 func TestBackendPoolDiscardsBrokenConnection(t *testing.T) {
 	connector := newPoolTestConnector(t)
-	pool := newBackendPool(1, time.Second, connector.connect)
+	pool := newBackendPool(1, 10, time.Second, connector.connect)
 	defer pool.close()
 
 	broken, err := pool.acquire(context.Background(), 1024)
@@ -113,7 +114,7 @@ func TestBackendPoolDiscardsBrokenConnection(t *testing.T) {
 
 func TestBackendPoolShutdownClosesIdleAndOwnedConnections(t *testing.T) {
 	connector := newPoolTestConnector(t)
-	pool := newBackendPool(2, time.Second, connector.connect)
+	pool := newBackendPool(2, 10, time.Second, connector.connect)
 
 	idle, err := pool.acquire(context.Background(), 1024)
 	if err != nil {
@@ -131,6 +132,119 @@ func TestBackendPoolShutdownClosesIdleAndOwnedConnections(t *testing.T) {
 	if _, err := pool.acquire(context.Background(), 1024); err == nil {
 		t.Fatal("acquire succeeded after pool shutdown")
 	}
+}
+
+func TestBackendPoolHandsBackendsToWaitersInFIFOOrder(t *testing.T) {
+	connector := newPoolTestConnector(t)
+	pool := newBackendPool(1, 2, time.Second, connector.connect)
+	defer pool.close()
+
+	owned, err := pool.acquire(context.Background(), 1024)
+	if err != nil {
+		t.Fatalf("acquire owned backend: %v", err)
+	}
+
+	firstResult := make(chan *establishedBackend, 1)
+	go func() {
+		backend, _ := pool.acquire(context.Background(), 1024)
+		firstResult <- backend
+	}()
+	waitForPoolWaiters(t, pool, 1)
+	secondResult := make(chan *establishedBackend, 1)
+	go func() {
+		backend, _ := pool.acquire(context.Background(), 1024)
+		secondResult <- backend
+	}()
+	waitForPoolWaiters(t, pool, 2)
+
+	pool.release(owned)
+	var first *establishedBackend
+	select {
+	case first = <-firstResult:
+	case <-secondResult:
+		t.Fatal("second waiter acquired the backend before the first waiter")
+	case <-time.After(time.Second):
+		t.Fatal("first waiter did not acquire the released backend")
+	}
+	pool.release(first)
+	select {
+	case second := <-secondResult:
+		pool.release(second)
+	case <-time.After(time.Second):
+		t.Fatal("second waiter did not acquire the subsequently released backend")
+	}
+}
+
+func TestBackendPoolBoundsAndCancelsWaiters(t *testing.T) {
+	connector := newPoolTestConnector(t)
+	pool := newBackendPool(1, 1, time.Second, connector.connect)
+	defer pool.close()
+
+	owned, err := pool.acquire(context.Background(), 1024)
+	if err != nil {
+		t.Fatalf("acquire owned backend: %v", err)
+	}
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	waitResult := make(chan error, 1)
+	go func() {
+		_, err := pool.acquire(waitCtx, 1024)
+		waitResult <- err
+	}()
+	waitForPoolWaiters(t, pool, 1)
+
+	if _, err := pool.acquire(context.Background(), 1024); !errors.Is(err, errPoolQueueFull) {
+		t.Fatalf("queue overflow error = %v, want %v", err, errPoolQueueFull)
+	}
+	cancelWait()
+	if err := <-waitResult; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled waiter error = %v, want context cancellation", err)
+	}
+	waitForPoolWaiters(t, pool, 0)
+
+	pool.release(owned)
+	reacquired, err := pool.acquire(context.Background(), 1024)
+	if err != nil {
+		t.Fatalf("acquire after waiter cancellation: %v", err)
+	}
+	pool.release(reacquired)
+
+	stats := pool.stats()
+	if stats.WaitCount != 1 || stats.TotalWaitTime <= 0 {
+		t.Fatalf("wait metrics = count %d duration %s, want one completed wait", stats.WaitCount, stats.TotalWaitTime)
+	}
+}
+
+func TestBackendPoolReportsConnectionMetrics(t *testing.T) {
+	connector := newPoolTestConnector(t)
+	pool := newBackendPool(1, 1, time.Second, connector.connect)
+	defer pool.close()
+
+	backend, err := pool.acquire(context.Background(), 1024)
+	if err != nil {
+		t.Fatalf("acquire backend: %v", err)
+	}
+	stats := pool.stats()
+	if stats.ActiveBackends != 1 || stats.IdleBackends != 0 || stats.TotalBackends != 1 {
+		t.Fatalf("active stats = %+v", stats)
+	}
+
+	pool.release(backend)
+	stats = pool.stats()
+	if stats.ActiveBackends != 0 || stats.IdleBackends != 1 || stats.TotalBackends != 1 {
+		t.Fatalf("idle stats = %+v", stats)
+	}
+}
+
+func waitForPoolWaiters(t *testing.T, pool *backendPool, expected int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if pool.stats().WaitingClients == expected {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("waiting clients = %d, want %d", pool.stats().WaitingClients, expected)
 }
 
 type poolTestConnector struct {

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -21,27 +22,39 @@ type ClientAuthMode string
 const ClientAuthTrust ClientAuthMode = "trust"
 
 type Config struct {
-	BackendAddress  string
-	BackendDatabase string
-	BackendUser     string
-	BackendPassword string
-	ClientAuthMode  ClientAuthMode
-	DialTimeout     time.Duration
-	MaxMessageSize  uint64
-	ProtocolDebug   bool
-	MaxBackends     int
+	BackendAddress     string
+	BackendDatabase    string
+	BackendUser        string
+	BackendPassword    string
+	ClientAuthMode     ClientAuthMode
+	DialTimeout        time.Duration
+	MaxMessageSize     uint64
+	ProtocolDebug      bool
+	MaxBackends        int
+	MaxClients         int
+	MaxPoolWaiters     int
+	PoolAcquireTimeout time.Duration
+}
+
+// ServerStats is a point-in-time snapshot of client and backend usage.
+type ServerStats struct {
+	ActiveClients int
+	Pool          PoolStats
 }
 
 type Server struct {
-	backendAddress  string
-	backendConfig   *pgconn.Config
-	backendDatabase string
-	clientAuthMode  ClientAuthMode
-	dialer          net.Dialer
-	logger          *slog.Logger
-	maxMessageSize  uint32
-	protocolDebug   bool
-	backendPool     *backendPool
+	backendAddress     string
+	backendConfig      *pgconn.Config
+	backendDatabase    string
+	clientAuthMode     ClientAuthMode
+	dialer             net.Dialer
+	logger             *slog.Logger
+	maxMessageSize     uint32
+	protocolDebug      bool
+	backendPool        *backendPool
+	clientSlots        chan struct{}
+	activeClients      atomic.Int64
+	poolAcquireTimeout time.Duration
 }
 
 func NewServer(config Config, logger *slog.Logger) (*Server, error) {
@@ -66,6 +79,15 @@ func NewServer(config Config, logger *slog.Logger) (*Server, error) {
 	if config.MaxBackends <= 0 {
 		return nil, errors.New("maximum backend connections must be greater than zero")
 	}
+	if config.MaxClients <= 0 {
+		return nil, errors.New("maximum client connections must be greater than zero")
+	}
+	if config.MaxPoolWaiters <= 0 {
+		return nil, errors.New("maximum pool waiters must be greater than zero")
+	}
+	if config.PoolAcquireTimeout <= 0 {
+		return nil, errors.New("pool acquisition timeout must be greater than zero")
+	}
 	if logger == nil {
 		return nil, errors.New("logger is required")
 	}
@@ -83,16 +105,18 @@ func NewServer(config Config, logger *slog.Logger) (*Server, error) {
 	}
 
 	server := &Server{
-		backendAddress:  config.BackendAddress,
-		backendConfig:   backendConfig,
-		backendDatabase: config.BackendDatabase,
-		clientAuthMode:  config.ClientAuthMode,
-		dialer:          dialer,
-		logger:          logger,
-		maxMessageSize:  uint32(config.MaxMessageSize),
-		protocolDebug:   config.ProtocolDebug,
+		backendAddress:     config.BackendAddress,
+		backendConfig:      backendConfig,
+		backendDatabase:    config.BackendDatabase,
+		clientAuthMode:     config.ClientAuthMode,
+		dialer:             dialer,
+		logger:             logger,
+		maxMessageSize:     uint32(config.MaxMessageSize),
+		protocolDebug:      config.ProtocolDebug,
+		clientSlots:        make(chan struct{}, config.MaxClients),
+		poolAcquireTimeout: config.PoolAcquireTimeout,
 	}
-	server.backendPool = newBackendPool(config.MaxBackends, config.DialTimeout, server.connectBackend)
+	server.backendPool = newBackendPool(config.MaxBackends, config.MaxPoolWaiters, config.DialTimeout, server.connectBackend)
 	return server, nil
 }
 
@@ -132,10 +156,36 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 			return fmt.Errorf("accept client connection: %w", err)
 		}
 
-		connections.Go(func() {
-			s.handleConnection(serveCtx, client)
-		})
+		select {
+		case s.clientSlots <- struct{}{}:
+			s.activeClients.Add(1)
+			connections.Go(func() {
+				defer func() {
+					<-s.clientSlots
+					s.activeClients.Add(-1)
+				}()
+				s.handleConnection(serveCtx, client)
+			})
+		default:
+			_ = client.SetWriteDeadline(time.Now().Add(s.dialer.Timeout))
+			s.sendClientFatalError(client, tooManyConnectionsCode, "pGObouncer client connection limit reached")
+			_ = client.Close()
+		}
 	}
+}
+
+// Stats returns a race-safe snapshot without blocking network operations.
+func (s *Server) Stats() ServerStats {
+	return ServerStats{
+		ActiveClients: int(s.activeClients.Load()),
+		Pool:          s.backendPool.stats(),
+	}
+}
+
+func (s *Server) acquireBackend(ctx context.Context) (*establishedBackend, error) {
+	acquireCtx, cancel := context.WithTimeout(ctx, s.poolAcquireTimeout)
+	defer cancel()
+	return s.backendPool.acquire(acquireCtx, s.maxMessageSize)
 }
 
 func (s *Server) handleConnection(ctx context.Context, client net.Conn) {

@@ -23,6 +23,9 @@ func main() {
 	maxMessageSize := flag.Uint64("max-message-size", proxy.DefaultMaxMessageSize, "maximum PostgreSQL message size in bytes")
 	protocolDebug := flag.Bool("protocol-debug", false, "log PostgreSQL message types and sizes")
 	maxBackends := flag.Int("max-backends", 10, "maximum number of PostgreSQL backend connections")
+	maxClients := flag.Int("max-clients", 100, "maximum number of concurrent client connections")
+	maxPoolWaiters := flag.Int("max-pool-waiters", 100, "maximum number of clients waiting for a backend")
+	poolAcquireTimeout := flag.Duration("pool-acquire-timeout", 30*time.Second, "maximum time to wait for a PostgreSQL backend")
 	flag.Parse()
 
 	logLevel := new(slog.LevelVar)
@@ -31,15 +34,18 @@ func main() {
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 	server, err := proxy.NewServer(proxy.Config{
-		BackendAddress:  *backendAddress,
-		BackendDatabase: *backendDatabase,
-		BackendUser:     *backendUser,
-		BackendPassword: *backendPassword,
-		ClientAuthMode:  proxy.ClientAuthTrust,
-		DialTimeout:     *dialTimeout,
-		MaxMessageSize:  *maxMessageSize,
-		ProtocolDebug:   *protocolDebug,
-		MaxBackends:     *maxBackends,
+		BackendAddress:     *backendAddress,
+		BackendDatabase:    *backendDatabase,
+		BackendUser:        *backendUser,
+		BackendPassword:    *backendPassword,
+		ClientAuthMode:     proxy.ClientAuthTrust,
+		DialTimeout:        *dialTimeout,
+		MaxMessageSize:     *maxMessageSize,
+		ProtocolDebug:      *protocolDebug,
+		MaxBackends:        *maxBackends,
+		MaxClients:         *maxClients,
+		MaxPoolWaiters:     *maxPoolWaiters,
+		PoolAcquireTimeout: *poolAcquireTimeout,
 	}, logger)
 	if err != nil {
 		logger.Error("invalid configuration", "error", err)

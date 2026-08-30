@@ -18,6 +18,8 @@ const (
 	invalidCatalogCode      = "3D000"
 	connectionFailureCode   = "08006"
 	featureNotSupportedCode = "0A000"
+	tooManyConnectionsCode  = "53300"
+	queryCanceledCode       = "57014"
 )
 
 type establishedBackend struct {
@@ -60,12 +62,31 @@ func (s *Server) serveClient(ctx context.Context, client net.Conn) error {
 		return errors.New(message)
 	}
 
-	backend, err := s.backendPool.acquire(ctx, s.maxMessageSize)
+	clientReader := newRequestedMessageReader(client, s.maxMessageSize)
+	clientReaderOwned := true
+	defer func() {
+		if clientReaderOwned {
+			_ = client.Close()
+			clientReader.stop()
+		}
+	}()
+	backend, pendingMessages, endedClientResult, clientReadOutstanding, err := s.acquireBackendWhileWatchingClient(ctx, clientReader)
+	if endedClientResult != nil {
+		if errors.Is(endedClientResult.err, io.EOF) || endedClientResult.message.Type() == 'X' {
+			return nil
+		}
+		return fmt.Errorf("read client while waiting for startup backend: %w", endedClientResult.err)
+	}
 	if err != nil {
 		s.logger.Error("establish PostgreSQL backend connection", "backend", s.backendAddress, "error", err)
-		code, message := clientBackendError(err)
+		code, message := clientPoolError(err)
 		s.sendClientFatalError(client, code, message)
 		return err
+	}
+	if len(pendingMessages) > 0 {
+		s.backendPool.release(backend)
+		s.sendClientFatalError(client, protocolViolationCode, "client sent protocol traffic before startup completed")
+		return errors.New("client sent protocol traffic before startup completed")
 	}
 
 	if err := s.completeClientStartup(client, backend); err != nil {
@@ -76,7 +97,8 @@ func (s *Server) serveClient(ctx context.Context, client net.Conn) error {
 
 	close(startupDone)
 	startupWatcherActive = false
-	return s.relayTransactions(ctx, client)
+	clientReaderOwned = false
+	return s.relayTransactions(ctx, client, clientReader, clientReadOutstanding)
 }
 
 func (s *Server) receiveClientStartup(client net.Conn) (protocol.StartupPacket, protocol.Startup, bool, error) {

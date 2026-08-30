@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/adnant1/pgobouncer/internal/protocol"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -254,6 +255,164 @@ func TestFailedTransactionRetainsBackendUntilRollback(t *testing.T) {
 	}
 }
 
+func TestPoolQueueLimitAndAcquisitionTimeout(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.MaxBackends = 1
+	proxyConfig.MaxPoolWaiters = 1
+	proxyConfig.PoolAcquireTimeout = 300 * time.Millisecond
+	proxyAddress, server := startIntegrationProxyWithServer(t, proxyConfig)
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	owner, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect backend owner: %v", err)
+	}
+	defer owner.Close(ctx)
+	waiter, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect waiting client: %v", err)
+	}
+	defer waiter.Close(ctx)
+	overflow, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect overflow client: %v", err)
+	}
+	defer overflow.Close(ctx)
+
+	transaction, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin backend-owning transaction: %v", err)
+	}
+	defer transaction.Rollback(ctx)
+	waitResult := make(chan error, 1)
+	go func() {
+		var answer int
+		waitResult <- waiter.QueryRow(ctx, "select 1").Scan(&answer)
+	}()
+	waitForIntegrationWaiters(t, server, 1)
+
+	var answer int
+	err = overflow.QueryRow(ctx, "select 1").Scan(&answer)
+	assertPostgreSQLErrorCode(t, err, tooManyConnectionsCode)
+	select {
+	case err := <-waitResult:
+		assertPostgreSQLErrorCode(t, err, queryCanceledCode)
+	case <-time.After(time.Second):
+		t.Fatal("waiting client did not receive acquisition timeout")
+	}
+
+	stats := server.Stats().Pool
+	if stats.WaitingClients != 0 || stats.WaitCount < 1 || stats.TotalWaitTime <= 0 {
+		t.Fatalf("pool wait metrics after timeout = %+v", stats)
+	}
+	if err := transaction.Rollback(ctx); err != nil {
+		t.Fatalf("rollback backend-owning transaction: %v", err)
+	}
+}
+
+func TestDisconnectedWaiterLeavesPoolQueue(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.MaxBackends = 1
+	proxyConfig.MaxPoolWaiters = 1
+	proxyConfig.PoolAcquireTimeout = 5 * time.Second
+	proxyAddress, server := startIntegrationProxyWithServer(t, proxyConfig)
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	owner, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect backend owner: %v", err)
+	}
+	defer owner.Close(ctx)
+	waiter, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect waiting client: %v", err)
+	}
+
+	transaction, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin backend-owning transaction: %v", err)
+	}
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	waitResult := make(chan error, 1)
+	go func() {
+		var answer int
+		waitResult <- waiter.QueryRow(waitCtx, "select 1").Scan(&answer)
+	}()
+	waitForIntegrationWaiters(t, server, 1)
+	cancelWait()
+	select {
+	case <-waitResult:
+	case <-time.After(time.Second):
+		t.Fatal("cancelled client query did not return")
+	}
+	if err := waiter.Close(ctx); err != nil {
+		t.Fatalf("close waiting client: %v", err)
+	}
+	waitForIntegrationWaiters(t, server, 0)
+
+	if err := transaction.Rollback(ctx); err != nil {
+		t.Fatalf("rollback backend-owning transaction: %v", err)
+	}
+	replacement, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect replacement client: %v", err)
+	}
+	defer replacement.Close(ctx)
+	var answer int
+	if err := replacement.QueryRow(ctx, "select 42").Scan(&answer); err != nil {
+		t.Fatalf("query after waiter cancellation: %v", err)
+	}
+}
+
+func TestDisconnectedStartupLeavesPoolQueue(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.MaxBackends = 1
+	proxyConfig.MaxPoolWaiters = 1
+	proxyConfig.PoolAcquireTimeout = 5 * time.Second
+	proxyAddress, server := startIntegrationProxyWithServer(t, proxyConfig)
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	owner, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect backend owner: %v", err)
+	}
+	defer owner.Close(ctx)
+	transaction, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin backend-owning transaction: %v", err)
+	}
+
+	waiter, err := net.Dial("tcp", proxyAddress)
+	if err != nil {
+		t.Fatalf("connect startup waiter: %v", err)
+	}
+	startupPayload := []byte("user\x00waiting-client\x00database\x00" + backendConfig.Database + "\x00\x00")
+	if _, err := waiter.Write(wireStartupPacket(protocol.ProtocolVersion3, startupPayload)); err != nil {
+		t.Fatalf("write waiting startup: %v", err)
+	}
+	waitForIntegrationWaiters(t, server, 1)
+	if err := waiter.Close(); err != nil {
+		t.Fatalf("close startup waiter: %v", err)
+	}
+	waitForIntegrationWaiters(t, server, 0)
+
+	if err := transaction.Rollback(ctx); err != nil {
+		t.Fatalf("rollback backend-owning transaction: %v", err)
+	}
+}
+
 func TestNamedPreparedStatementIsRejected(t *testing.T) {
 	backendConfig := integrationBackendConfig(t)
 	requireIntegrationBackend(t, backendConfig)
@@ -327,17 +486,25 @@ func requireIntegrationBackend(t *testing.T, config *pgx.ConnConfig) {
 
 func integrationProxyConfig(backendConfig *pgx.ConnConfig) Config {
 	return Config{
-		BackendAddress:  net.JoinHostPort(backendConfig.Host, strconv.Itoa(int(backendConfig.Port))),
-		BackendDatabase: backendConfig.Database,
-		BackendUser:     backendConfig.User,
-		BackendPassword: backendConfig.Password,
-		ClientAuthMode:  ClientAuthTrust,
-		DialTimeout:     time.Second,
-		MaxBackends:     2,
+		BackendAddress:     net.JoinHostPort(backendConfig.Host, strconv.Itoa(int(backendConfig.Port))),
+		BackendDatabase:    backendConfig.Database,
+		BackendUser:        backendConfig.User,
+		BackendPassword:    backendConfig.Password,
+		ClientAuthMode:     ClientAuthTrust,
+		DialTimeout:        time.Second,
+		MaxBackends:        2,
+		MaxClients:         20,
+		MaxPoolWaiters:     20,
+		PoolAcquireTimeout: time.Second,
 	}
 }
 
 func startIntegrationProxy(t *testing.T, config Config) string {
+	address, _ := startIntegrationProxyWithServer(t, config)
+	return address
+}
+
+func startIntegrationProxyWithServer(t *testing.T, config Config) (string, *Server) {
 	t.Helper()
 
 	server, err := NewServer(config, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -365,7 +532,19 @@ func startIntegrationProxy(t *testing.T, config Config) string {
 			t.Error("proxy did not stop after cancellation")
 		}
 	})
-	return listener.Addr().String()
+	return listener.Addr().String(), server
+}
+
+func waitForIntegrationWaiters(t *testing.T, server *Server, expected int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if server.Stats().Pool.WaitingClients == expected {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("waiting clients = %d, want %d", server.Stats().Pool.WaitingClients, expected)
 }
 
 func integrationClientConfig(t *testing.T, backendConfig *pgx.ConnConfig, proxyAddress string) *pgx.ConnConfig {
