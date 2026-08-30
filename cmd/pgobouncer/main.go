@@ -1,0 +1,47 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/adnant1/pgobouncer/internal/proxy"
+)
+
+func main() {
+	listenAddress := flag.String("listen", "127.0.0.1:6432", "address on which to accept PostgreSQL clients")
+	backendAddress := flag.String("backend", "127.0.0.1:5432", "PostgreSQL server address")
+	dialTimeout := flag.Duration("dial-timeout", 5*time.Second, "timeout for connecting to PostgreSQL")
+	flag.Parse()
+
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	server, err := proxy.NewServer(proxy.Config{
+		BackendAddress: *backendAddress,
+		DialTimeout:    *dialTimeout,
+	}, logger)
+	if err != nil {
+		logger.Error("invalid configuration", "error", err)
+		os.Exit(1)
+	}
+
+	listener, err := net.Listen("tcp", *listenAddress)
+	if err != nil {
+		logger.Error("listen", "address", *listenAddress, "error", err)
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	logger.Info("proxy started", "listen", listener.Addr(), "backend", *backendAddress)
+	if err := server.Serve(ctx, listener); err != nil {
+		logger.Error("proxy stopped", "error", err)
+		os.Exit(1)
+	}
+	logger.Info("proxy stopped")
+}
