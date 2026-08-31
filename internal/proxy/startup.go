@@ -21,6 +21,7 @@ const (
 	tooManyConnectionsCode  = "53300"
 	queryCanceledCode       = "57014"
 	invalidPasswordCode     = "28P01"
+	adminShutdownCode       = "57P01"
 )
 
 type establishedBackend struct {
@@ -40,6 +41,8 @@ func (s *Server) serveClient(ctx context.Context, client net.Conn) error {
 		select {
 		case <-ctx.Done():
 			_ = client.Close()
+		case <-s.drainStarted:
+			_ = client.Close()
 		case <-startupDone:
 		}
 	}()
@@ -58,6 +61,7 @@ func (s *Server) serveClient(ctx context.Context, client net.Conn) error {
 		return s.forwardCancellation(ctx, packet)
 	}
 	if !s.admitClient() {
+		s.rejectedConnections.Add(1)
 		s.sendClientFatalError(client, tooManyConnectionsCode, "pGObouncer client connection limit reached")
 		return errors.New("client connection limit reached")
 	}
@@ -75,6 +79,9 @@ func (s *Server) serveClient(ctx context.Context, client net.Conn) error {
 	defer s.cancellations.unregister(session)
 	// Authenticate before checkout so invalid clients cannot consume backends.
 	if err := s.authenticateClient(client, startup.User); err != nil {
+		if errors.Is(err, errClientAuthentication) {
+			s.authenticationFailures.Add(1)
+		}
 		if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 			s.sendClientFatalError(client, invalidPasswordCode, fmt.Sprintf("password authentication failed for user %q", startup.User))
 		}

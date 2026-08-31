@@ -12,6 +12,7 @@ import (
 )
 
 var errSessionFeatureNotSupported = errors.New("session-bound protocol feature is not supported")
+var errServerDraining = errors.New("server is draining")
 
 const maxPendingMessagesWhileWaiting = 64
 
@@ -113,6 +114,7 @@ func (s *Server) relayTransactions(
 	var backendReader *requestedMessageReader
 	var backendResults <-chan messageReadResult
 	state := new(backendRelayState)
+	drainStarted := s.drainStarted
 
 	discardBackend := func() {
 		if backend == nil {
@@ -128,6 +130,12 @@ func (s *Server) relayTransactions(
 
 	for {
 		select {
+		case <-drainStarted:
+			if backend == nil {
+				return nil
+			}
+			// An owned backend may finish its current transaction before shutdown.
+			drainStarted = nil
 		case result := <-clientReader.results:
 			if result.err != nil {
 				discardBackend()
@@ -138,6 +146,8 @@ func (s *Server) relayTransactions(
 			}
 
 			message := result.message
+			s.frontendMessages.Add(1)
+			s.frontendBytes.Add(uint64(message.Size()))
 			s.logMessage("client_to_proxy", message)
 			if err := validateTransactionMessage(message); err != nil {
 				discardBackend()
@@ -154,6 +164,10 @@ func (s *Server) relayTransactions(
 			}
 
 			if backend == nil {
+				if s.isDraining() {
+					s.sendClientFatalError(client, adminShutdownCode, "pGObouncer is shutting down")
+					return errServerDraining
+				}
 				var pendingClientMessages []protocol.Message
 				var endedClientResult *messageReadResult
 				var clientReadOutstanding bool
@@ -220,6 +234,8 @@ func (s *Server) relayTransactions(
 			}
 
 			message := result.message
+			s.backendMessages.Add(1)
+			s.backendBytes.Add(uint64(message.Size()))
 			status, readyForQuery := message.ReadyForQueryStatus()
 			if readyForQuery {
 				if status != 'I' && status != 'T' && status != 'E' {
@@ -245,6 +261,10 @@ func (s *Server) relayTransactions(
 				backend = nil
 				backendReader = nil
 				backendResults = nil
+				s.completedTransactions.Add(1)
+				if s.isDraining() {
+					return nil
+				}
 				continue
 			}
 			backendReader.request()
@@ -261,6 +281,9 @@ func (s *Server) acquireBackendWhileWatchingClient(
 	ctx context.Context,
 	clientReader *requestedMessageReader,
 ) (*establishedBackend, []protocol.Message, *messageReadResult, bool, error) {
+	if s.isDraining() {
+		return nil, nil, nil, false, errServerDraining
+	}
 	acquireCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	acquireResult := make(chan backendAcquireResult, 1)
@@ -275,7 +298,20 @@ func (s *Server) acquireBackendWhileWatchingClient(
 	clientReader.request()
 	for {
 		select {
+		case <-s.drainStarted:
+			cancel()
+			result := <-acquireResult
+			if result.backend != nil {
+				s.backendPool.release(result.backend)
+			}
+			return nil, nil, nil, false, errServerDraining
 		case result := <-acquireResult:
+			if s.isDraining() {
+				if result.backend != nil {
+					s.backendPool.release(result.backend)
+				}
+				return nil, nil, nil, false, errServerDraining
+			}
 			return result.backend, pendingMessages, nil, clientReadOutstanding, result.err
 		case clientResult := <-clientReader.results:
 			clientReadOutstanding = false
@@ -306,6 +342,9 @@ func clientConnectionEnded(result messageReadResult) bool {
 }
 
 func clientPoolError(err error) (string, string) {
+	if errors.Is(err, errServerDraining) {
+		return adminShutdownCode, "pGObouncer is shutting down"
+	}
 	if errors.Is(err, errPoolQueueFull) {
 		return tooManyConnectionsCode, "pGObouncer backend wait queue is full"
 	}

@@ -371,6 +371,7 @@ func TestNewServerValidatesConfiguration(t *testing.T) {
 		{name: "invalid maximum clients", config: configWith(validConfig, func(config *Config) { config.MaxClients = 0 }), logger: logger},
 		{name: "invalid maximum waiters", config: configWith(validConfig, func(config *Config) { config.MaxPoolWaiters = 0 }), logger: logger},
 		{name: "invalid acquisition timeout", config: configWith(validConfig, func(config *Config) { config.PoolAcquireTimeout = 0 }), logger: logger},
+		{name: "invalid drain timeout", config: configWith(validConfig, func(config *Config) { config.DrainTimeout = 0 }), logger: logger},
 		{name: "missing logger", config: validConfig},
 		{name: "message size too small", config: configWith(validConfig, func(config *Config) { config.MaxMessageSize = 7 }), logger: logger},
 	}
@@ -682,6 +683,7 @@ func testServerConfig(backendAddress string) Config {
 		MaxClients:         20,
 		MaxPoolWaiters:     20,
 		PoolAcquireTimeout: time.Second,
+		DrainTimeout:       time.Second,
 	}
 }
 

@@ -109,7 +109,25 @@ func TestBackendPoolDiscardsBrokenConnection(t *testing.T) {
 	if connector.connectionCount.Load() != 2 {
 		t.Fatalf("connections created = %d, want 2", connector.connectionCount.Load())
 	}
+	if discarded := pool.stats().DiscardedBackends; discarded != 1 {
+		t.Fatalf("discarded backends = %d, want 1", discarded)
+	}
 	pool.release(replacement)
+}
+
+func TestBackendPoolRecordsConnectionFailure(t *testing.T) {
+	pool := newBackendPool(1, 1, time.Second, func(context.Context) (*establishedBackend, error) {
+		return nil, errors.New("backend unavailable")
+	})
+	defer pool.close()
+
+	if _, err := pool.acquire(context.Background(), 1024); err == nil {
+		t.Fatal("backend acquisition unexpectedly succeeded")
+	}
+	stats := pool.stats()
+	if stats.ConnectionFailures != 1 || stats.TotalBackends != 0 {
+		t.Fatalf("pool stats after connection failure = %+v", stats)
+	}
 }
 
 func TestBackendPoolShutdownClosesIdleAndOwnedConnections(t *testing.T) {

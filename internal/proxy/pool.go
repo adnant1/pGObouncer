@@ -18,13 +18,15 @@ var (
 
 // PoolStats is a point-in-time snapshot of backend ownership and waiting.
 type PoolStats struct {
-	ActiveBackends int
-	IdleBackends   int
-	Connecting     int
-	WaitingClients int
-	TotalBackends  int
-	WaitCount      uint64
-	TotalWaitTime  time.Duration
+	ActiveBackends     int
+	IdleBackends       int
+	Connecting         int
+	WaitingClients     int
+	TotalBackends      int
+	WaitCount          uint64
+	TotalWaitTime      time.Duration
+	ConnectionFailures uint64
+	DiscardedBackends  uint64
 }
 
 type backendConnector func(context.Context) (*establishedBackend, error)
@@ -41,18 +43,20 @@ type poolWaiter struct {
 }
 
 type backendPool struct {
-	mu             sync.Mutex
-	maximum        int
-	maximumWaiters int
-	healthTimeout  time.Duration
-	connecting     int
-	all            map[*establishedBackend]struct{}
-	idle           []*establishedBackend
-	waiters        []*poolWaiter
-	waitCount      uint64
-	totalWaitTime  time.Duration
-	closed         bool
-	connect        backendConnector
+	mu                 sync.Mutex
+	maximum            int
+	maximumWaiters     int
+	healthTimeout      time.Duration
+	connecting         int
+	all                map[*establishedBackend]struct{}
+	idle               []*establishedBackend
+	waiters            []*poolWaiter
+	waitCount          uint64
+	totalWaitTime      time.Duration
+	connectionFailures uint64
+	discardedBackends  uint64
+	closed             bool
+	connect            backendConnector
 }
 
 func newBackendPool(maximum, maximumWaiters int, healthTimeout time.Duration, connect backendConnector) *backendPool {
@@ -140,6 +144,9 @@ func (p *backendPool) finishConnection(ctx context.Context) (*establishedBackend
 
 	p.mu.Lock()
 	p.connecting--
+	if err != nil {
+		p.connectionFailures++
+	}
 	if err == nil && !p.closed {
 		p.all[backend] = struct{}{}
 	}
@@ -174,6 +181,7 @@ func (p *backendPool) discard(backend *establishedBackend) {
 	_ = backend.connection.Close()
 	p.mu.Lock()
 	delete(p.all, backend)
+	p.discardedBackends++
 	p.dispatchLocked()
 	p.mu.Unlock()
 }
@@ -208,13 +216,15 @@ func (p *backendPool) stats() PoolStats {
 	defer p.mu.Unlock()
 
 	return PoolStats{
-		ActiveBackends: len(p.all) - len(p.idle),
-		IdleBackends:   len(p.idle),
-		Connecting:     p.connecting,
-		WaitingClients: len(p.waiters),
-		TotalBackends:  len(p.all) + p.connecting,
-		WaitCount:      p.waitCount,
-		TotalWaitTime:  p.totalWaitTime,
+		ActiveBackends:     len(p.all) - len(p.idle),
+		IdleBackends:       len(p.idle),
+		Connecting:         p.connecting,
+		WaitingClients:     len(p.waiters),
+		TotalBackends:      len(p.all) + p.connecting,
+		WaitCount:          p.waitCount,
+		TotalWaitTime:      p.totalWaitTime,
+		ConnectionFailures: p.connectionFailures,
+		DiscardedBackends:  p.discardedBackends,
 	}
 }
 

@@ -2,9 +2,10 @@ package main
 
 import (
 	"context"
-	"flag"
+	"errors"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -14,59 +15,69 @@ import (
 )
 
 func main() {
-	listenAddress := flag.String("listen", "127.0.0.1:6432", "address on which to accept PostgreSQL clients")
-	backendAddress := flag.String("backend", "127.0.0.1:5432", "PostgreSQL server address")
-	backendDatabase := flag.String("backend-database", "pgobouncer", "PostgreSQL database used by backend connections")
-	backendUser := flag.String("backend-user", "pgobouncer", "PostgreSQL user used by backend connections")
-	backendPassword := flag.String("backend-password", os.Getenv("PGOBOUNCER_BACKEND_PASSWORD"), "PostgreSQL password used by backend connections")
-	clientAuth := flag.String("client-auth", string(proxy.ClientAuthTrust), "client authentication mode: trust or scram-sha-256")
-	clientSCRAMVerifierFile := flag.String("client-scram-verifier-file", "", "path to the client SCRAM verifier file")
-	dialTimeout := flag.Duration("dial-timeout", 5*time.Second, "timeout for connecting to PostgreSQL")
-	maxMessageSize := flag.Uint64("max-message-size", proxy.DefaultMaxMessageSize, "maximum PostgreSQL message size in bytes")
-	protocolDebug := flag.Bool("protocol-debug", false, "log PostgreSQL message types and sizes")
-	maxBackends := flag.Int("max-backends", 10, "maximum number of PostgreSQL backend connections")
-	maxClients := flag.Int("max-clients", 100, "maximum number of concurrent client connections")
-	maxPoolWaiters := flag.Int("max-pool-waiters", 100, "maximum number of clients waiting for a backend")
-	poolAcquireTimeout := flag.Duration("pool-acquire-timeout", 30*time.Second, "maximum time to wait for a PostgreSQL backend")
-	flag.Parse()
-
-	logLevel := new(slog.LevelVar)
-	if *protocolDebug {
-		logLevel.Set(slog.LevelDebug)
+	bootstrapLogger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	config, err := loadConfiguration(os.Args[1:], os.Getenv("PGOBOUNCER_BACKEND_PASSWORD"))
+	if err != nil {
+		bootstrapLogger.Error("invalid configuration", "error", err)
+		os.Exit(1)
 	}
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
-	server, err := proxy.NewServer(proxy.Config{
-		BackendAddress:          *backendAddress,
-		BackendDatabase:         *backendDatabase,
-		BackendUser:             *backendUser,
-		BackendPassword:         *backendPassword,
-		ClientAuthMode:          proxy.ClientAuthMode(*clientAuth),
-		ClientSCRAMVerifierFile: *clientSCRAMVerifierFile,
-		DialTimeout:             *dialTimeout,
-		MaxMessageSize:          *maxMessageSize,
-		ProtocolDebug:           *protocolDebug,
-		MaxBackends:             *maxBackends,
-		MaxClients:              *maxClients,
-		MaxPoolWaiters:          *maxPoolWaiters,
-		PoolAcquireTimeout:      *poolAcquireTimeout,
-	}, logger)
+	logOptions := &slog.HandlerOptions{Level: config.LogLevel}
+	var logHandler slog.Handler = slog.NewJSONHandler(os.Stdout, logOptions)
+	if config.LogFormat == "text" {
+		logHandler = slog.NewTextHandler(os.Stdout, logOptions)
+	}
+	logger := slog.New(logHandler)
+	server, err := proxy.NewServer(config.Proxy, logger)
 	if err != nil {
 		logger.Error("invalid configuration", "error", err)
 		os.Exit(1)
 	}
 
-	listener, err := net.Listen("tcp", *listenAddress)
+	listener, err := net.Listen("tcp", config.ListenAddress)
 	if err != nil {
-		logger.Error("listen", "address", *listenAddress, "error", err)
+		logger.Error("listen", "address", config.ListenAddress, "error", err)
+		os.Exit(1)
+	}
+	operationsListener, err := net.Listen("tcp", config.AdminAddress)
+	if err != nil {
+		_ = listener.Close()
+		logger.Error("listen for operations", "address", config.AdminAddress, "error", err)
 		os.Exit(1)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	logger.Info("proxy started", "listen", listener.Addr(), "backend", *backendAddress)
-	if err := server.Serve(ctx, listener); err != nil {
-		logger.Error("proxy stopped", "error", err)
+	operationsServer := &http.Server{
+		Handler:           server.OperationsHandler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	proxyResult := make(chan error, 1)
+	operationsResult := make(chan error, 1)
+	go func() { proxyResult <- server.Serve(ctx, listener) }()
+	go func() { operationsResult <- operationsServer.Serve(operationsListener) }()
+
+	logger.Info("proxy started", "listen", listener.Addr(), "admin_listen", operationsListener.Addr(), "backend", config.Proxy.BackendAddress)
+	var runError error
+	select {
+	case runError = <-proxyResult:
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = operationsServer.Shutdown(shutdownCtx)
+		cancel()
+		if operationsError := <-operationsResult; operationsError != nil && !errors.Is(operationsError, http.ErrServerClosed) && runError == nil {
+			runError = operationsError
+		}
+	case operationsError := <-operationsResult:
+		if operationsError != nil && !errors.Is(operationsError, http.ErrServerClosed) {
+			runError = operationsError
+		}
+		stop()
+		if proxyError := <-proxyResult; proxyError != nil && runError == nil {
+			runError = proxyError
+		}
+	}
+	if runError != nil {
+		logger.Error("proxy stopped", "error", runError)
 		os.Exit(1)
 	}
 	logger.Info("proxy stopped")

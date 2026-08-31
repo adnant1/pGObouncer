@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/exec"
 	"strconv"
 	"sync"
 	"testing"
@@ -670,6 +671,242 @@ func TestProxyReportsBackendAuthenticationFailure(t *testing.T) {
 	assertPostgreSQLErrorCode(t, err, "28P01")
 }
 
+func TestProxyRecoversAfterBackendConnectionFailure(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyAddress, server := startIntegrationProxyWithServer(t, integrationProxyConfig(backendConfig))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+	first, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect first client: %v", err)
+	}
+	var firstProcessID int
+	if err := first.QueryRow(ctx, "select pg_backend_pid()").Scan(&firstProcessID); err != nil {
+		t.Fatalf("query first backend process ID: %v", err)
+	}
+	if err := first.Close(ctx); err != nil {
+		t.Fatalf("close first client: %v", err)
+	}
+
+	observer, err := pgx.ConnectConfig(ctx, backendConfig)
+	if err != nil {
+		t.Fatalf("connect backend observer: %v", err)
+	}
+	defer observer.Close(ctx)
+	var terminated bool
+	if err := observer.QueryRow(ctx, "select pg_terminate_backend($1)", firstProcessID).Scan(&terminated); err != nil {
+		t.Fatalf("terminate pooled backend: %v", err)
+	}
+	if !terminated {
+		t.Fatalf("PostgreSQL did not terminate backend %d", firstProcessID)
+	}
+
+	replacement, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect replacement client: %v", err)
+	}
+	defer replacement.Close(ctx)
+	var replacementProcessID int
+	if err := replacement.QueryRow(ctx, "select pg_backend_pid()").Scan(&replacementProcessID); err != nil {
+		t.Fatalf("query replacement backend process ID: %v", err)
+	}
+	if replacementProcessID == firstProcessID {
+		t.Fatalf("terminated backend %d was reused", firstProcessID)
+	}
+	if server.Stats().Pool.DiscardedBackends == 0 {
+		t.Fatal("failed backend was not recorded as discarded")
+	}
+}
+
+func TestProxyGracefullyDrainsActiveTransaction(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.DrainTimeout = 3 * time.Second
+	proxyAddress, server, stopProxy, serveResult := startUnmanagedIntegrationProxy(t, proxyConfig)
+	stopped := false
+	defer func() {
+		if !stopped {
+			stopProxy()
+			<-serveResult
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	connection, err := pgx.ConnectConfig(ctx, integrationClientConfig(t, backendConfig, proxyAddress))
+	if err != nil {
+		t.Fatalf("connect client: %v", err)
+	}
+	defer connection.Close(ctx)
+	transaction, err := connection.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin transaction: %v", err)
+	}
+
+	stopProxy()
+	var answer int
+	if err := transaction.QueryRow(ctx, "select 42").Scan(&answer); err != nil {
+		t.Fatalf("query while draining: %v", err)
+	}
+	if answer != 42 {
+		t.Fatalf("query result = %d, want 42", answer)
+	}
+	if err := transaction.Commit(ctx); err != nil {
+		t.Fatalf("commit while draining: %v", err)
+	}
+	select {
+	case err := <-serveResult:
+		stopped = true
+		if err != nil {
+			t.Fatalf("serve returned an error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("proxy did not stop after the active transaction became idle")
+	}
+	if server.stateName() != "stopped" {
+		t.Fatalf("server state = %q, want stopped", server.stateName())
+	}
+}
+
+func TestProxyForcesShutdownAtDrainDeadline(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.DrainTimeout = 100 * time.Millisecond
+	proxyAddress, _, stopProxy, serveResult := startUnmanagedIntegrationProxy(t, proxyConfig)
+	stopped := false
+	defer func() {
+		if !stopped {
+			stopProxy()
+			<-serveResult
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	connection, err := pgx.ConnectConfig(ctx, integrationClientConfig(t, backendConfig, proxyAddress))
+	if err != nil {
+		t.Fatalf("connect client: %v", err)
+	}
+	defer connection.Close(ctx)
+	transaction, err := connection.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin transaction: %v", err)
+	}
+
+	started := time.Now()
+	stopProxy()
+	select {
+	case err := <-serveResult:
+		stopped = true
+		if err != nil {
+			t.Fatalf("serve returned an error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("proxy exceeded its drain deadline")
+	}
+	if elapsed := time.Since(started); elapsed < proxyConfig.DrainTimeout {
+		t.Fatalf("proxy stopped after %s, before drain timeout %s", elapsed, proxyConfig.DrainTimeout)
+	}
+	if err := transaction.QueryRow(ctx, "select 1").Scan(new(int)); err == nil {
+		t.Fatal("transaction remained usable after forced shutdown")
+	}
+}
+
+func TestProxyLoadRemainsWithinBackendLimit(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.MaxBackends = 3
+	proxyConfig.MaxClients = 50
+	proxyConfig.MaxPoolWaiters = 50
+	proxyConfig.PoolAcquireTimeout = 5 * time.Second
+	proxyAddress, server := startIntegrationProxyWithServer(t, proxyConfig)
+	baseClientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	const clientCount = 30
+	const queriesPerClient = 10
+	var clients sync.WaitGroup
+	for clientNumber := range clientCount {
+		clients.Go(func() {
+			clientConfig := baseClientConfig.Copy()
+			clientConfig.User = fmt.Sprintf("load-client-%d", clientNumber)
+			connection, err := pgx.ConnectConfig(ctx, clientConfig)
+			if err != nil {
+				t.Errorf("client %d: connect: %v", clientNumber, err)
+				return
+			}
+			defer connection.Close(ctx)
+			for queryNumber := range queriesPerClient {
+				var answer int
+				if err := connection.QueryRow(ctx, "select 42", pgx.QueryExecModeSimpleProtocol).Scan(&answer); err != nil {
+					t.Errorf("client %d query %d: %v", clientNumber, queryNumber, err)
+					return
+				}
+			}
+		})
+	}
+	clients.Wait()
+	stats := server.Stats()
+	if stats.Pool.TotalBackends > proxyConfig.MaxBackends {
+		t.Fatalf("total backends = %d, limit = %d", stats.Pool.TotalBackends, proxyConfig.MaxBackends)
+	}
+	if stats.CompletedTransactions < clientCount*queriesPerClient {
+		t.Fatalf("completed transactions = %d, want at least %d", stats.CompletedTransactions, clientCount*queriesPerClient)
+	}
+}
+
+func TestProxyRecoversAfterPostgreSQLRestart(t *testing.T) {
+	if os.Getenv("PGOBOUNCER_DOCKER_RESTART_TEST") != "1" {
+		t.Skip("set PGOBOUNCER_DOCKER_RESTART_TEST=1 to allow this test to restart the development PostgreSQL container")
+	}
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyAddress := startIntegrationProxy(t, integrationProxyConfig(backendConfig))
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	connection, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect before restart: %v", err)
+	}
+	if err := connection.QueryRow(ctx, "select 1").Scan(new(int)); err != nil {
+		t.Fatalf("query before restart: %v", err)
+	}
+	connection.Close(ctx)
+
+	containerStarted := false
+	defer func() {
+		if !containerStarted {
+			_ = exec.Command("docker", "start", "pgobouncer-postgres").Run()
+		}
+	}()
+	if output, err := exec.CommandContext(ctx, "docker", "stop", "pgobouncer-postgres").CombinedOutput(); err != nil {
+		t.Fatalf("stop PostgreSQL container: %v: %s", err, output)
+	}
+	if output, err := exec.CommandContext(ctx, "docker", "start", "pgobouncer-postgres").CombinedOutput(); err != nil {
+		t.Fatalf("start PostgreSQL container: %v: %s", err, output)
+	}
+	containerStarted = true
+	waitForIntegrationPostgreSQL(t, ctx, backendConfig)
+
+	replacement, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect after restart without restarting proxy: %v", err)
+	}
+	defer replacement.Close(ctx)
+	if err := replacement.QueryRow(ctx, "select 42").Scan(new(int)); err != nil {
+		t.Fatalf("query after restart: %v", err)
+	}
+}
+
 func integrationBackendConfig(t *testing.T) *pgx.ConnConfig {
 	t.Helper()
 
@@ -704,6 +941,7 @@ func integrationProxyConfig(backendConfig *pgx.ConnConfig) Config {
 		MaxClients:         20,
 		MaxPoolWaiters:     20,
 		PoolAcquireTimeout: time.Second,
+		DrainTimeout:       time.Second,
 	}
 }
 
@@ -741,6 +979,38 @@ func startIntegrationProxyWithServer(t *testing.T, config Config) (string, *Serv
 		}
 	})
 	return listener.Addr().String(), server
+}
+
+func startUnmanagedIntegrationProxy(t *testing.T, config Config) (string, *Server, context.CancelFunc, <-chan error) {
+	t.Helper()
+	server, err := NewServer(config, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("create proxy: %v", err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	proxyCtx, stopProxy := context.WithCancel(context.Background())
+	serveResult := make(chan error, 1)
+	go func() { serveResult <- server.Serve(proxyCtx, listener) }()
+	return listener.Addr().String(), server, stopProxy, serveResult
+}
+
+func waitForIntegrationPostgreSQL(t *testing.T, ctx context.Context, config *pgx.ConnConfig) {
+	t.Helper()
+	for {
+		connection, err := pgx.ConnectConfig(ctx, config)
+		if err == nil {
+			connection.Close(ctx)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("PostgreSQL did not become ready after restart: %v", ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 func waitForIntegrationWaiters(t *testing.T, server *Server, expected int) {
