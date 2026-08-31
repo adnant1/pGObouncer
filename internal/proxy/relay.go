@@ -87,6 +87,7 @@ func (s *Server) relayTransactions(
 	client net.Conn,
 	clientReader *requestedMessageReader,
 	clientReadOutstanding bool,
+	session *clientSession,
 ) error {
 	if !clientReadOutstanding {
 		clientReader.request()
@@ -117,6 +118,7 @@ func (s *Server) relayTransactions(
 		if backend == nil {
 			return
 		}
+		session.clearBackend(backend)
 		s.backendPool.discard(backend)
 		backendReader.stop()
 		backend = nil
@@ -166,6 +168,11 @@ func (s *Server) relayTransactions(
 				if err != nil {
 					code, message := clientPoolError(err)
 					s.sendClientFatalError(client, code, message)
+					return err
+				}
+				if err := session.assignBackend(backend); err != nil {
+					s.backendPool.discard(backend)
+					backend = nil
 					return err
 				}
 				state = new(backendRelayState)
@@ -233,6 +240,7 @@ func (s *Server) relayTransactions(
 
 			if readyForQuery && status == 'I' && state.certain() {
 				backendReader.stop()
+				session.clearBackend(backend)
 				s.backendPool.release(backend)
 				backend = nil
 				backendReader = nil

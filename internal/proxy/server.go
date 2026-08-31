@@ -52,9 +52,11 @@ type Server struct {
 	maxMessageSize     uint32
 	protocolDebug      bool
 	backendPool        *backendPool
+	connectionSlots    chan struct{}
 	clientSlots        chan struct{}
 	activeClients      atomic.Int64
 	poolAcquireTimeout time.Duration
+	cancellations      *cancellationRegistry
 }
 
 func NewServer(config Config, logger *slog.Logger) (*Server, error) {
@@ -113,8 +115,10 @@ func NewServer(config Config, logger *slog.Logger) (*Server, error) {
 		logger:             logger,
 		maxMessageSize:     uint32(config.MaxMessageSize),
 		protocolDebug:      config.ProtocolDebug,
+		connectionSlots:    make(chan struct{}, config.MaxClients+1),
 		clientSlots:        make(chan struct{}, config.MaxClients),
 		poolAcquireTimeout: config.PoolAcquireTimeout,
+		cancellations:      newCancellationRegistry(),
 	}
 	server.backendPool = newBackendPool(config.MaxBackends, config.MaxPoolWaiters, config.DialTimeout, server.connectBackend)
 	return server, nil
@@ -157,13 +161,9 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 		}
 
 		select {
-		case s.clientSlots <- struct{}{}:
-			s.activeClients.Add(1)
+		case s.connectionSlots <- struct{}{}:
 			connections.Go(func() {
-				defer func() {
-					<-s.clientSlots
-					s.activeClients.Add(-1)
-				}()
+				defer func() { <-s.connectionSlots }()
 				s.handleConnection(serveCtx, client)
 			})
 		default:
@@ -172,6 +172,21 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 			_ = client.Close()
 		}
 	}
+}
+
+func (s *Server) admitClient() bool {
+	select {
+	case s.clientSlots <- struct{}{}:
+		s.activeClients.Add(1)
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) releaseClient() {
+	<-s.clientSlots
+	s.activeClients.Add(-1)
 }
 
 // Stats returns a race-safe snapshot without blocking network operations.

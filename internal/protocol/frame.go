@@ -90,6 +90,29 @@ func (p StartupPacket) Size() int {
 	return len(p.data)
 }
 
+// CancellationKey returns the process ID and secret from a cancellation request.
+func (p StartupPacket) CancellationKey() (uint32, []byte, error) {
+	if p.kind != CancelRequest || len(p.data) != 16 {
+		return 0, nil, fmt.Errorf("%w: packet is not a cancellation request", ErrInvalidStartupMessage)
+	}
+	secretKey := make([]byte, 4)
+	copy(secretKey, p.data[12:16])
+	return binary.BigEndian.Uint32(p.data[8:12]), secretKey, nil
+}
+
+// NewCancelRequest constructs a PostgreSQL cancellation request packet.
+func NewCancelRequest(processID uint32, secretKey []byte) (StartupPacket, error) {
+	if len(secretKey) != 4 {
+		return StartupPacket{}, fmt.Errorf("cancellation secret key has length %d, want 4", len(secretKey))
+	}
+	data := make([]byte, 16)
+	binary.BigEndian.PutUint32(data, uint32(len(data)))
+	binary.BigEndian.PutUint32(data[4:8], cancelRequestCode)
+	binary.BigEndian.PutUint32(data[8:12], processID)
+	copy(data[12:16], secretKey)
+	return StartupPacket{data: data, kind: CancelRequest, code: cancelRequestCode}, nil
+}
+
 func (p StartupPacket) WriteTo(writer io.Writer) (int64, error) {
 	written, err := writeFull(writer, p.data)
 	if err != nil {

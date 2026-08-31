@@ -207,7 +207,7 @@ func TestClientStartupUsesAuthenticatedBackendMetadata(t *testing.T) {
 				receivedParameter = true
 			}
 		case *pgproto3.BackendKeyData:
-			receivedKey = message.ProcessID == 0 && bytes.Equal(message.SecretKey, []byte{0, 0, 0, 0})
+			receivedKey = message.ProcessID != 0 && len(message.SecretKey) == 4 && !bytes.Equal(message.SecretKey, []byte{0, 0, 0, 0})
 		case *pgproto3.ReadyForQuery:
 			if message.TxStatus != 'I' {
 				t.Fatalf("transaction status = %q, want I", message.TxStatus)
@@ -250,7 +250,7 @@ func TestServerReturnsProtocolErrorForInvalidStartup(t *testing.T) {
 	}
 }
 
-func TestServerForwardsCancellationWithoutBackendStartup(t *testing.T) {
+func TestServerIgnoresUnknownCancellationKey(t *testing.T) {
 	backendAddress, cancellation, stopBackend := startCancellationBackend(t)
 	defer stopBackend()
 
@@ -272,11 +272,46 @@ func TestServerForwardsCancellationWithoutBackendStartup(t *testing.T) {
 
 	select {
 	case packet := <-cancellation:
-		if packet.Kind() != protocol.CancelRequest || packet.Size() != 16 {
-			t.Fatalf("forwarded packet kind=%q size=%d", packet.Kind(), packet.Size())
+		t.Fatalf("unknown cancellation key was forwarded: kind=%q size=%d", packet.Kind(), packet.Size())
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestServerTranslatesClientCancellationKey(t *testing.T) {
+	backendAddress, cancellation, stopBackend := startCancellationBackend(t)
+	defer stopBackend()
+	server, err := NewServer(
+		testServerConfig(backendAddress),
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+	)
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	session, err := server.cancellations.register()
+	if err != nil {
+		t.Fatalf("register client session: %v", err)
+	}
+	defer server.cancellations.unregister(session)
+	backend := &establishedBackend{processID: 1234, secretKey: []byte{0, 0, 0, 1}}
+	if err := session.assignBackend(backend); err != nil {
+		t.Fatalf("assign backend: %v", err)
+	}
+	clientPacket := clientCancellationPacket(t, session)
+	if err := server.forwardCancellation(context.Background(), clientPacket); err != nil {
+		t.Fatalf("forward translated cancellation: %v", err)
+	}
+
+	select {
+	case packet := <-cancellation:
+		processID, secretKey, err := packet.CancellationKey()
+		if err != nil {
+			t.Fatalf("read backend cancellation key: %v", err)
+		}
+		if processID != 1234 || !bytes.Equal(secretKey, []byte{0, 0, 0, 1}) {
+			t.Fatalf("backend cancellation key = %d, %v", processID, secretKey)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("backend did not receive cancellation request")
+		t.Fatal("backend did not receive translated cancellation request")
 	}
 }
 
@@ -396,6 +431,12 @@ func TestServerRejectsConnectionsAboveClientLimit(t *testing.T) {
 		t.Fatalf("connect first client: %v", err)
 	}
 	defer first.Close()
+	if err := writeTestStartup(first); err != nil {
+		t.Fatalf("write first client startup: %v", err)
+	}
+	if err := readUntilReadyForQuery(first); err != nil {
+		t.Fatalf("complete first client startup: %v", err)
+	}
 	waitForActiveClients(t, server, 1)
 
 	second, err := net.Dial("tcp", listener.Addr().String())

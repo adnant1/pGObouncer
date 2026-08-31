@@ -56,11 +56,22 @@ func (s *Server) serveClient(ctx context.Context, client net.Conn) error {
 	if cancellation {
 		return s.forwardCancellation(ctx, packet)
 	}
+	if !s.admitClient() {
+		s.sendClientFatalError(client, tooManyConnectionsCode, "pGObouncer client connection limit reached")
+		return errors.New("client connection limit reached")
+	}
+	defer s.releaseClient()
 	if startup.Database != s.backendDatabase {
 		message := fmt.Sprintf("database %q is not configured", startup.Database)
 		s.sendClientFatalError(client, invalidCatalogCode, message)
 		return errors.New(message)
 	}
+	session, err := s.cancellations.register()
+	if err != nil {
+		s.sendClientFatalError(client, connectionFailureCode, "pGObouncer could not create a cancellation identity")
+		return err
+	}
+	defer s.cancellations.unregister(session)
 
 	clientReader := newRequestedMessageReader(client, s.maxMessageSize)
 	clientReaderOwned := true
@@ -89,7 +100,7 @@ func (s *Server) serveClient(ctx context.Context, client net.Conn) error {
 		return errors.New("client sent protocol traffic before startup completed")
 	}
 
-	if err := s.completeClientStartup(client, backend); err != nil {
+	if err := s.completeClientStartup(client, backend, session); err != nil {
 		s.backendPool.release(backend)
 		return err
 	}
@@ -98,7 +109,7 @@ func (s *Server) serveClient(ctx context.Context, client net.Conn) error {
 	close(startupDone)
 	startupWatcherActive = false
 	clientReaderOwned = false
-	return s.relayTransactions(ctx, client, clientReader, clientReadOutstanding)
+	return s.relayTransactions(ctx, client, clientReader, clientReadOutstanding, session)
 }
 
 func (s *Server) receiveClientStartup(client net.Conn) (protocol.StartupPacket, protocol.Startup, bool, error) {
@@ -163,7 +174,7 @@ func (s *Server) connectBackend(ctx context.Context) (*establishedBackend, error
 	}, nil
 }
 
-func (s *Server) completeClientStartup(client net.Conn, backend *establishedBackend) error {
+func (s *Server) completeClientStartup(client net.Conn, backend *establishedBackend, session *clientSession) error {
 	messages := []pgproto3.BackendMessage{&pgproto3.AuthenticationOk{}}
 
 	parameterNames := make([]string, 0, len(backend.parameterStatuses))
@@ -178,28 +189,14 @@ func (s *Server) completeClientStartup(client net.Conn, backend *establishedBack
 		})
 	}
 
+	processID, secretKey := session.startupKey()
 	messages = append(
 		messages,
-		// Backend cancellation credentials cannot safely outlive a pooled client
-		// session. Milestone 7 will replace these placeholders with proxy keys.
-		&pgproto3.BackendKeyData{SecretKey: make([]byte, 4)},
+		&pgproto3.BackendKeyData{ProcessID: processID, SecretKey: secretKey},
 		&pgproto3.ReadyForQuery{TxStatus: backend.transactionStatus},
 	)
 	if err := writeBackendMessages(client, messages...); err != nil {
 		return fmt.Errorf("complete client startup: %w", err)
-	}
-	return nil
-}
-
-func (s *Server) forwardCancellation(ctx context.Context, packet protocol.StartupPacket) error {
-	backend, err := s.dialer.DialContext(ctx, "tcp", s.backendAddress)
-	if err != nil {
-		return fmt.Errorf("connect backend for cancellation: %w", err)
-	}
-	defer backend.Close()
-
-	if _, err := packet.WriteTo(backend); err != nil {
-		return fmt.Errorf("forward cancellation request: %w", err)
 	}
 	return nil
 }

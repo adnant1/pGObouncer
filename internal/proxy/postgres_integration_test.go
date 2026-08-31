@@ -430,6 +430,149 @@ func TestNamedPreparedStatementIsRejected(t *testing.T) {
 	assertPostgreSQLErrorCode(t, err, featureNotSupportedCode)
 }
 
+func TestCancellationTargetsOnlyRequestingClient(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.MaxBackends = 2
+	proxyAddress := startIntegrationProxy(t, proxyConfig)
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	target, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect cancellation target: %v", err)
+	}
+	defer target.Close(ctx)
+	other, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect other client: %v", err)
+	}
+	defer other.Close(ctx)
+	observer, err := pgx.ConnectConfig(ctx, backendConfig)
+	if err != nil {
+		t.Fatalf("connect backend observer: %v", err)
+	}
+	defer observer.Close(ctx)
+
+	targetResult := make(chan error, 1)
+	go func() {
+		_, err := target.Exec(ctx, "select pg_sleep(10) /* pgobouncer-cancel-target */")
+		targetResult <- err
+	}()
+	otherResult := make(chan error, 1)
+	go func() {
+		_, err := other.Exec(ctx, "select pg_sleep(0.5) /* pgobouncer-cancel-other */")
+		otherResult <- err
+	}()
+	waitForBackendQuery(t, ctx, observer, "pgobouncer-cancel-target")
+	waitForBackendQuery(t, ctx, observer, "pgobouncer-cancel-other")
+
+	if err := target.PgConn().CancelRequest(ctx); err != nil {
+		t.Fatalf("send cancellation request: %v", err)
+	}
+	select {
+	case err := <-targetResult:
+		assertPostgreSQLErrorCode(t, err, queryCanceledCode)
+	case <-time.After(2 * time.Second):
+		t.Fatal("target query was not cancelled")
+	}
+	select {
+	case err := <-otherResult:
+		if err != nil {
+			t.Fatalf("other client query was affected by cancellation: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("other client query did not finish")
+	}
+
+	var answer int
+	if err := target.QueryRow(ctx, "select 42").Scan(&answer); err != nil {
+		t.Fatalf("query after cancellation: %v", err)
+	}
+}
+
+func TestCancellationWorksAtClientLimit(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.MaxBackends = 1
+	proxyConfig.MaxClients = 1
+	proxyAddress := startIntegrationProxy(t, proxyConfig)
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	connection, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect client: %v", err)
+	}
+	defer connection.Close(ctx)
+	observer, err := pgx.ConnectConfig(ctx, backendConfig)
+	if err != nil {
+		t.Fatalf("connect backend observer: %v", err)
+	}
+	defer observer.Close(ctx)
+
+	queryResult := make(chan error, 1)
+	go func() {
+		_, err := connection.Exec(ctx, "select pg_sleep(10) /* pgobouncer-client-limit-cancel */")
+		queryResult <- err
+	}()
+	waitForBackendQuery(t, ctx, observer, "pgobouncer-client-limit-cancel")
+	if err := connection.PgConn().CancelRequest(ctx); err != nil {
+		t.Fatalf("send cancellation request at client limit: %v", err)
+	}
+	select {
+	case err := <-queryResult:
+		assertPostgreSQLErrorCode(t, err, queryCanceledCode)
+	case <-time.After(2 * time.Second):
+		t.Fatal("query was not cancelled at the client limit")
+	}
+}
+
+func TestDisconnectDuringTransactionDiscardsBackend(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.MaxBackends = 1
+	proxyAddress, server := startIntegrationProxyWithServer(t, proxyConfig)
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	owner, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect transaction owner: %v", err)
+	}
+	transaction, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin transaction: %v", err)
+	}
+	var abandonedProcessID uint32
+	if err := transaction.QueryRow(ctx, "select pg_backend_pid()").Scan(&abandonedProcessID); err != nil {
+		t.Fatalf("query abandoned backend process ID: %v", err)
+	}
+	if err := owner.PgConn().Conn().Close(); err != nil {
+		t.Fatalf("close transaction owner socket: %v", err)
+	}
+	waitForIntegrationBackends(t, server, 0)
+
+	replacement, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect replacement client: %v", err)
+	}
+	defer replacement.Close(ctx)
+	var replacementProcessID uint32
+	if err := replacement.QueryRow(ctx, "select pg_backend_pid()").Scan(&replacementProcessID); err != nil {
+		t.Fatalf("query replacement backend process ID: %v", err)
+	}
+	if replacementProcessID == abandonedProcessID {
+		t.Fatalf("abandoned backend process %d was reused", abandonedProcessID)
+	}
+}
+
 func TestProxyRejectsUnconfiguredClientDatabase(t *testing.T) {
 	backendConfig := integrationBackendConfig(t)
 	requireIntegrationBackend(t, backendConfig)
@@ -545,6 +688,39 @@ func waitForIntegrationWaiters(t *testing.T, server *Server, expected int) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("waiting clients = %d, want %d", server.Stats().Pool.WaitingClients, expected)
+}
+
+func waitForIntegrationBackends(t *testing.T, server *Server, expected int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if server.Stats().Pool.TotalBackends == expected {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("total backends = %d, want %d", server.Stats().Pool.TotalBackends, expected)
+}
+
+func waitForBackendQuery(t *testing.T, ctx context.Context, observer *pgx.Conn, marker string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var active bool
+		err := observer.QueryRow(
+			ctx,
+			"select exists (select 1 from pg_stat_activity where state = 'active' and query like '%' || $1 || '%')",
+			marker,
+		).Scan(&active)
+		if err != nil {
+			t.Fatalf("inspect backend activity: %v", err)
+		}
+		if active {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("backend query containing %q did not become active", marker)
 }
 
 func integrationClientConfig(t *testing.T, backendConfig *pgx.ConnConfig, proxyAddress string) *pgx.ConnConfig {

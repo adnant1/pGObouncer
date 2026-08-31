@@ -66,6 +66,35 @@ func TestReadStartupPacketKinds(t *testing.T) {
 	}
 }
 
+func TestCancellationKeyRoundTrip(t *testing.T) {
+	wantSecret := []byte{1, 2, 3, 4}
+	packet, err := NewCancelRequest(42, wantSecret)
+	if err != nil {
+		t.Fatalf("create cancellation request: %v", err)
+	}
+	var encoded bytes.Buffer
+	if _, err := packet.WriteTo(&encoded); err != nil {
+		t.Fatalf("encode cancellation request: %v", err)
+	}
+	decoded, err := ReadStartupPacket(&encoded, testMaxMessageSize)
+	if err != nil {
+		t.Fatalf("read cancellation request: %v", err)
+	}
+	processID, secretKey, err := decoded.CancellationKey()
+	if err != nil {
+		t.Fatalf("read cancellation key: %v", err)
+	}
+	if processID != 42 || !bytes.Equal(secretKey, wantSecret) {
+		t.Fatalf("cancellation key = %d, %v, want 42, %v", processID, secretKey, wantSecret)
+	}
+
+	wantSecret[0] = 9
+	_, secretKey, _ = decoded.CancellationKey()
+	if secretKey[0] != 1 {
+		t.Fatal("cancellation request retained mutable caller secret")
+	}
+}
+
 func TestParseStartup(t *testing.T) {
 	packet, err := ReadStartupPacket(
 		bytes.NewReader(startupPacket(ProtocolVersion3, []byte("user\x00alice\x00database\x00app\x00application_name\x00test\x00\x00"))),
