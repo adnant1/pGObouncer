@@ -588,6 +588,71 @@ func TestProxyRejectsUnconfiguredClientDatabase(t *testing.T) {
 	assertPostgreSQLErrorCode(t, err, invalidCatalogCode)
 }
 
+func TestProxyAuthenticatesClientWithSCRAM(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.ClientAuthMode = ClientAuthSCRAM
+	proxyConfig.ClientSCRAMVerifierFile = writeTestVerifierFile(
+		t,
+		"application-user:"+testSCRAMVerifier(t, "client-password", []byte("0123456789abcdef"), 4096)+"\n",
+	)
+	proxyAddress := startIntegrationProxy(t, proxyConfig)
+
+	clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+	clientConfig.User = "application-user"
+	clientConfig.Password = "client-password"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	connection, err := pgx.ConnectConfig(ctx, clientConfig)
+	if err != nil {
+		t.Fatalf("connect with SCRAM: %v", err)
+	}
+	defer connection.Close(ctx)
+
+	var answer int
+	if err := connection.QueryRow(ctx, "select 42").Scan(&answer); err != nil {
+		t.Fatalf("query through authenticated connection: %v", err)
+	}
+	if answer != 42 {
+		t.Fatalf("query result = %d, want 42", answer)
+	}
+}
+
+func TestProxyRejectsInvalidSCRAMCredentialsBeforeBackendCheckout(t *testing.T) {
+	backendConfig := integrationBackendConfig(t)
+	requireIntegrationBackend(t, backendConfig)
+	proxyConfig := integrationProxyConfig(backendConfig)
+	proxyConfig.ClientAuthMode = ClientAuthSCRAM
+	proxyConfig.ClientSCRAMVerifierFile = writeTestVerifierFile(
+		t,
+		"application-user:"+testSCRAMVerifier(t, "correct-password", []byte("0123456789abcdef"), 4096)+"\n",
+	)
+	proxyAddress, server := startIntegrationProxyWithServer(t, proxyConfig)
+
+	for _, test := range []struct {
+		name     string
+		user     string
+		password string
+	}{
+		{name: "wrong password", user: "application-user", password: "wrong-password"},
+		{name: "unknown user", user: "unknown-user", password: "wrong-password"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clientConfig := integrationClientConfig(t, backendConfig, proxyAddress)
+			clientConfig.User = test.user
+			clientConfig.Password = test.password
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := pgx.ConnectConfig(ctx, clientConfig)
+			assertPostgreSQLErrorCode(t, err, invalidPasswordCode)
+			if server.Stats().Pool.TotalBackends != 0 {
+				t.Fatalf("authentication failure opened %d backend connections", server.Stats().Pool.TotalBackends)
+			}
+		})
+	}
+}
+
 func TestProxyReportsBackendAuthenticationFailure(t *testing.T) {
 	backendConfig := integrationBackendConfig(t)
 	requireIntegrationBackend(t, backendConfig)

@@ -19,21 +19,25 @@ const DefaultMaxMessageSize uint64 = 16 * 1024 * 1024
 
 type ClientAuthMode string
 
-const ClientAuthTrust ClientAuthMode = "trust"
+const (
+	ClientAuthTrust ClientAuthMode = "trust"
+	ClientAuthSCRAM ClientAuthMode = "scram-sha-256"
+)
 
 type Config struct {
-	BackendAddress     string
-	BackendDatabase    string
-	BackendUser        string
-	BackendPassword    string
-	ClientAuthMode     ClientAuthMode
-	DialTimeout        time.Duration
-	MaxMessageSize     uint64
-	ProtocolDebug      bool
-	MaxBackends        int
-	MaxClients         int
-	MaxPoolWaiters     int
-	PoolAcquireTimeout time.Duration
+	BackendAddress          string
+	BackendDatabase         string
+	BackendUser             string
+	BackendPassword         string
+	ClientAuthMode          ClientAuthMode
+	ClientSCRAMVerifierFile string
+	DialTimeout             time.Duration
+	MaxMessageSize          uint64
+	ProtocolDebug           bool
+	MaxBackends             int
+	MaxClients              int
+	MaxPoolWaiters          int
+	PoolAcquireTimeout      time.Duration
 }
 
 // ServerStats is a point-in-time snapshot of client and backend usage.
@@ -43,20 +47,21 @@ type ServerStats struct {
 }
 
 type Server struct {
-	backendAddress     string
-	backendConfig      *pgconn.Config
-	backendDatabase    string
-	clientAuthMode     ClientAuthMode
-	dialer             net.Dialer
-	logger             *slog.Logger
-	maxMessageSize     uint32
-	protocolDebug      bool
-	backendPool        *backendPool
-	connectionSlots    chan struct{}
-	clientSlots        chan struct{}
-	activeClients      atomic.Int64
-	poolAcquireTimeout time.Duration
-	cancellations      *cancellationRegistry
+	backendAddress       string
+	backendConfig        *pgconn.Config
+	backendDatabase      string
+	clientAuthMode       ClientAuthMode
+	clientSCRAMVerifiers *scramVerifierSet
+	dialer               net.Dialer
+	logger               *slog.Logger
+	maxMessageSize       uint32
+	protocolDebug        bool
+	backendPool          *backendPool
+	connectionSlots      chan struct{}
+	clientSlots          chan struct{}
+	activeClients        atomic.Int64
+	poolAcquireTimeout   time.Duration
+	cancellations        *cancellationRegistry
 }
 
 func NewServer(config Config, logger *slog.Logger) (*Server, error) {
@@ -72,7 +77,22 @@ func NewServer(config Config, logger *slog.Logger) (*Server, error) {
 	if config.BackendUser == "" {
 		return nil, errors.New("backend user is required")
 	}
-	if config.ClientAuthMode != ClientAuthTrust {
+	var clientSCRAMVerifiers *scramVerifierSet
+	switch config.ClientAuthMode {
+	case ClientAuthTrust:
+		if config.ClientSCRAMVerifierFile != "" {
+			return nil, errors.New("client SCRAM verifier file cannot be used with trust authentication")
+		}
+	case ClientAuthSCRAM:
+		if config.ClientSCRAMVerifierFile == "" {
+			return nil, errors.New("client SCRAM verifier file is required for SCRAM-SHA-256 authentication")
+		}
+		var err error
+		clientSCRAMVerifiers, err = loadSCRAMVerifierFile(config.ClientSCRAMVerifierFile)
+		if err != nil {
+			return nil, fmt.Errorf("load client SCRAM verifiers: %w", err)
+		}
+	default:
 		return nil, fmt.Errorf("unsupported client authentication mode %q", config.ClientAuthMode)
 	}
 	if config.DialTimeout <= 0 {
@@ -107,18 +127,19 @@ func NewServer(config Config, logger *slog.Logger) (*Server, error) {
 	}
 
 	server := &Server{
-		backendAddress:     config.BackendAddress,
-		backendConfig:      backendConfig,
-		backendDatabase:    config.BackendDatabase,
-		clientAuthMode:     config.ClientAuthMode,
-		dialer:             dialer,
-		logger:             logger,
-		maxMessageSize:     uint32(config.MaxMessageSize),
-		protocolDebug:      config.ProtocolDebug,
-		connectionSlots:    make(chan struct{}, config.MaxClients+1),
-		clientSlots:        make(chan struct{}, config.MaxClients),
-		poolAcquireTimeout: config.PoolAcquireTimeout,
-		cancellations:      newCancellationRegistry(),
+		backendAddress:       config.BackendAddress,
+		backendConfig:        backendConfig,
+		backendDatabase:      config.BackendDatabase,
+		clientAuthMode:       config.ClientAuthMode,
+		clientSCRAMVerifiers: clientSCRAMVerifiers,
+		dialer:               dialer,
+		logger:               logger,
+		maxMessageSize:       uint32(config.MaxMessageSize),
+		protocolDebug:        config.ProtocolDebug,
+		connectionSlots:      make(chan struct{}, config.MaxClients+1),
+		clientSlots:          make(chan struct{}, config.MaxClients),
+		poolAcquireTimeout:   config.PoolAcquireTimeout,
+		cancellations:        newCancellationRegistry(),
 	}
 	server.backendPool = newBackendPool(config.MaxBackends, config.MaxPoolWaiters, config.DialTimeout, server.connectBackend)
 	return server, nil

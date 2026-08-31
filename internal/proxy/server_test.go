@@ -364,6 +364,8 @@ func TestNewServerValidatesConfiguration(t *testing.T) {
 		{name: "missing database", config: configWith(validConfig, func(config *Config) { config.BackendDatabase = "" }), logger: logger},
 		{name: "missing user", config: configWith(validConfig, func(config *Config) { config.BackendUser = "" }), logger: logger},
 		{name: "invalid client auth", config: configWith(validConfig, func(config *Config) { config.ClientAuthMode = "invalid" }), logger: logger},
+		{name: "SCRAM without verifier file", config: configWith(validConfig, func(config *Config) { config.ClientAuthMode = ClientAuthSCRAM }), logger: logger},
+		{name: "trust with verifier file", config: configWith(validConfig, func(config *Config) { config.ClientSCRAMVerifierFile = "users.conf" }), logger: logger},
 		{name: "invalid timeout", config: configWith(validConfig, func(config *Config) { config.DialTimeout = 0 }), logger: logger},
 		{name: "invalid maximum backends", config: configWith(validConfig, func(config *Config) { config.MaxBackends = 0 }), logger: logger},
 		{name: "invalid maximum clients", config: configWith(validConfig, func(config *Config) { config.MaxClients = 0 }), logger: logger},

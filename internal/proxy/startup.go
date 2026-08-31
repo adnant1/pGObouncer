@@ -20,6 +20,7 @@ const (
 	featureNotSupportedCode = "0A000"
 	tooManyConnectionsCode  = "53300"
 	queryCanceledCode       = "57014"
+	invalidPasswordCode     = "28P01"
 )
 
 type establishedBackend struct {
@@ -72,6 +73,13 @@ func (s *Server) serveClient(ctx context.Context, client net.Conn) error {
 		return err
 	}
 	defer s.cancellations.unregister(session)
+	// Authenticate before checkout so invalid clients cannot consume backends.
+	if err := s.authenticateClient(client, startup.User); err != nil {
+		if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+			s.sendClientFatalError(client, invalidPasswordCode, fmt.Sprintf("password authentication failed for user %q", startup.User))
+		}
+		return fmt.Errorf("authenticate client: %w", err)
+	}
 
 	clientReader := newRequestedMessageReader(client, s.maxMessageSize)
 	clientReaderOwned := true
